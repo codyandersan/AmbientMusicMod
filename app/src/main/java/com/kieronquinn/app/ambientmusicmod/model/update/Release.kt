@@ -23,15 +23,17 @@ private val ACCEPTED_CONTENT_TYPES = setOf(
     "binary/octet-stream"
 )
 
+fun GitHubRelease.Asset.isApk(): Boolean {
+    val isApkName = fileName?.endsWith(".apk", ignoreCase = true) == true
+    val isApkContentType = contentType?.lowercase() == "application/vnd.android.package-archive"
+    val isGenericTypeWithApkExt = isApkName && (contentType == null || ACCEPTED_CONTENT_TYPES.contains(contentType.lowercase()))
+    return isApkContentType || isGenericTypeWithApkExt || isApkName
+}
+
 fun GitHubRelease.toRelease(title: String, localVersion: String?): Release? {
     val resolvedTag = tag ?: return null
     val resolvedVersionName = versionName?.takeIf { it.isNotBlank() } ?: resolvedTag
-    val asset = assets?.firstOrNull { candidate ->
-        val isApkName = candidate.fileName?.endsWith(".apk", ignoreCase = true) == true
-        val isApkContentType = candidate.contentType?.lowercase() == "application/vnd.android.package-archive"
-        val isGenericTypeWithApkExt = isApkName && (candidate.contentType == null || ACCEPTED_CONTENT_TYPES.contains(candidate.contentType.lowercase()))
-        isApkContentType || isGenericTypeWithApkExt || isApkName
-    } ?: return null
+    val asset = assets?.firstOrNull { candidate -> candidate.isApk() } ?: return null
     val downloadUrl = asset.downloadUrl ?: return null
     val fileName = asset.fileName ?: return null
     val gitHubUrl = gitHubUrl ?: "https://github.com"
