@@ -205,19 +205,28 @@ class DownloadDiagnosticsRepositoryImpl(
                 .build()
             client.newCall(req).execute().use { resp ->
                 val dur = SystemClock.elapsedRealtime() - t5Start
-                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                val stream = resp.body?.byteStream()
+                var bytesRead = 0
+                if (stream != null) {
+                    val buf = ByteArray(2048)
+                    while (bytesRead < buf.size) {
+                        val n = stream.read(buf, bytesRead, buf.size - bytesRead)
+                        if (n <= 0) break
+                        bytesRead += n
+                    }
+                }
                 val contentRange = resp.header("Content-Range") ?: "missing"
                 val etag = resp.header("ETag") ?: "missing"
                 val acceptRanges = resp.header("Accept-Ranges") ?: "missing"
-                if (resp.code == 206 && bytes.size == 1024) {
+                if (resp.code == 206 && bytesRead == 1024) {
                     val msg = "OK (%dms): HTTP 206 Partial Content, received %d bytes from '%s'. Content-Range=%s, Accept-Ranges=%s, ETag=%s".format(
-                        Locale.US, dur, bytes.size, testPackUrl, contentRange, acceptRanges, etag
+                        Locale.US, dur, bytesRead, testPackUrl, contentRange, acceptRanges, etag
                     )
                     downloadLogRepository.logInfo(TAG, "Diagnostics #5 passed: $msg")
                     updateCheck(4, DownloadDiagnosticsRepository.CheckStatus.PASSED, msg, dur)
                 } else {
                     val msg = "Unexpected response (%dms): HTTP %d %s, received %d bytes (expected 1024). Content-Range=%s, URL=%s".format(
-                        Locale.US, dur, resp.code, resp.message, bytes.size, contentRange, testPackUrl
+                        Locale.US, dur, resp.code, resp.message, bytesRead, contentRange, testPackUrl
                     )
                     downloadLogRepository.logWarn(TAG, "Diagnostics #5 warning/fail: $msg")
                     val st = if (resp.isSuccessful) DownloadDiagnosticsRepository.CheckStatus.WARNING

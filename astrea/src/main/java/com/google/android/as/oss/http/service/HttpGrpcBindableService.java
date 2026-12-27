@@ -91,6 +91,7 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
           "storage.googleapis.com",
           "dl.google.com",
           "www.gstatic.com",
+          "gstatic.com",
           "raw.githubusercontent.com",
           "api.github.com",
           "github.com",
@@ -847,12 +848,15 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
       return;
     }
 
-    ConnectionDetails connectionDetails =
+    java.util.Optional<ConnectionDetails> detailsOpt =
         networkUsageLogRepository
             .getContentMap()
             .get()
-            .getHttpConnectionDetails(request.getUrl())
-            .get();
+            .getHttpConnectionDetails(request.getUrl());
+    if (!detailsOpt.isPresent()) {
+      return;
+    }
+    ConnectionDetails connectionDetails = detailsOpt.get();
     NetworkUsageEntity entity =
         NetworkUsageLogUtils.createHttpNetworkUsageEntity(
             connectionDetails, status, size, request.getUrl());

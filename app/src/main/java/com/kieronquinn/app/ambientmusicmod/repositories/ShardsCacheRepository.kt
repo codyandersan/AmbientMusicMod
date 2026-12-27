@@ -180,12 +180,10 @@ class ShardsCacheRepositoryImpl(
         private const val BUFFER_SIZE = 32 * 1024
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    private val cacheRoot = File(context.filesDir, CACHE_DIR_NAME).apply { mkdirs() }
-    private val completedDir = File(cacheRoot, COMPLETED_SUBDIR).apply { mkdirs() }
-    private val partialDir = File(cacheRoot, PARTIAL_SUBDIR).apply { mkdirs() }
-    private val metaDir = File(cacheRoot, META_SUBDIR).apply { mkdirs() }
+    private val cacheRoot = File(context.filesDir, CACHE_DIR_NAME)
+    private val completedDir = File(cacheRoot, COMPLETED_SUBDIR)
+    private val partialDir = File(cacheRoot, PARTIAL_SUBDIR)
+    private val metaDir = File(cacheRoot, META_SUBDIR)
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -201,7 +199,9 @@ class ShardsCacheRepositoryImpl(
         _downloadState.asStateFlow()
 
     private val isDownloading = AtomicBoolean(false)
-    private var activeDownloadJob: Job? = null
+    @Volatile private var activeDownloadJob: Job? = null
+    @Volatile private var lastCacheMissTriggerMs: Long = 0L
+    private val cacheMissCooldownMs = 60_000L
     private val knownPackSizesByUrl = ConcurrentHashMap<String, Long>()
     private val knownPackNamesByUrl = ConcurrentHashMap<String, String>()
 
@@ -209,7 +209,9 @@ class ShardsCacheRepositoryImpl(
         AstreaCacheBridge.setHandler(this)
     }
 
-    override fun getCacheRootDir(): File = cacheRoot
+    override fun getCacheRootDir(): File = cacheRoot.also {
+        if (!it.exists()) it.mkdirs()
+    }
 
     /**
      * Resolves a URL's canonical filename (last path segment of the URL, e.g., `tree_core_shard`
@@ -278,6 +280,14 @@ class ShardsCacheRepositoryImpl(
         if (!url.contains("music-iq-db") || url.endsWith("manifest.json")) {
             return false
         }
+        if (isDownloading.get()) {
+            return true
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastCacheMissTriggerMs < cacheMissCooldownMs) {
+            return true
+        }
+        lastCacheMissTriggerMs = now
         downloadLogRepository.logInfo(
             TAG,
             "Astrea cache miss for pack URL: $url (headers=$requestHeaders). Triggering AMM background downloader."
@@ -537,6 +547,8 @@ class ShardsCacheRepositoryImpl(
 
                 // Watchdog coroutine for real-time progress + stuck detection
                 val progressWatchdog = launch {
+                    var wasStuck = false
+                    var lastStuckLogMs = 0L
                     while (isActive) {
                         val now = SystemClock.elapsedRealtime()
                         val idleMs = now - lastByteTimestamp.get()
@@ -551,12 +563,14 @@ class ShardsCacheRepositoryImpl(
                             diagnoseStuckReason(idleMs)
                         } else null
 
-                        if (isStuck) {
+                        if (isStuck && (!wasStuck || now - lastStuckLogMs >= 60_000L)) {
+                            lastStuckLogMs = now
                             downloadLogRepository.logWarn(
                                 TAG,
                                 "Download stuck detected: no bytes for ${idleMs / 1000}s ($stuckReason)"
                             )
                         }
+                        wasStuck = isStuck
 
                         val state = ShardsCacheRepository.DatabaseDownloadState.Downloading(
                             manifestUrl = plan.manifestUrl,
@@ -572,7 +586,7 @@ class ShardsCacheRepositoryImpl(
                         )
                         _downloadState.value = state
                         onNotificationUpdate(state)
-                        delay(500L)
+                        delay(1000L)
                     }
                 }
 

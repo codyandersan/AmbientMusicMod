@@ -80,11 +80,7 @@ abstract class UpdatesViewModel: ViewModel() {
             val supportsMultipleCountries: Boolean,
             val cacheSummary: ShardsCacheRepository.CacheSummary,
             val importExportState: ImportExportState? = null
-        ): State() {
-            override fun equals(other: Any?): Boolean {
-                return false
-            }
-        }
+        ): State()
     }
 
     sealed class UpdatesSettingsItem(val type: ItemType): BaseSettingsItem(type) {
@@ -151,6 +147,7 @@ class UpdatesViewModelImpl(
     override val toastBus = _toastBus.asSharedFlow()
 
     private val automaticDatabaseUpdates = settingsRepository.automaticMusicDatabaseUpdates
+    @Volatile private var lastAutoTriggeredManifestUrl: String? = null
 
     private fun getAmmState(clearCache: Boolean) = flow {
         emit(updatesRepository.getAMMUpdateState(clearCache))
@@ -211,7 +208,10 @@ class UpdatesViewModelImpl(
                 }
                 else -> true
             }
-            if(automaticUpdates && shards.updateAvailable && shards.remote != null){
+            if(automaticUpdates && shards.updateAvailable && shards.remote != null &&
+                shards.remote.url != lastAutoTriggeredManifestUrl
+            ){
+                lastAutoTriggeredManifestUrl = shards.remote.url
                 deviceConfigRepository.indexManifest.set(shards.remote.url)
                 shardsCacheRepository.startForegroundDownload(force = false)
             }

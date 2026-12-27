@@ -185,11 +185,8 @@ class ShardsRepositoryImpl(
         val cursor = contentResolver.safeQuery(
             URI_DOWNLOAD_STATE, null, null, null, null
         ) ?: return@contentResolverAsTFlow 0
-        val count = cursor.map {
-            it.getInt(0)
-        }.firstOrNull() ?: 0
-        count.also {
-            cursor.close()
+        cursor.use { c ->
+            c.map { it.getInt(0) }.firstOrNull() ?: 0
         }
     }.flowOn(Dispatchers.IO)
 
@@ -232,11 +229,8 @@ class ShardsRepositoryImpl(
         val cursor = contentResolver.safeQuery(
             uri, null, null, null, null
         ) ?: return@withContext 0
-        val count = cursor.map {
-            it.getInt(0)
-        }.firstOrNull() ?: 0
-        count.also {
-            cursor.close()
+        cursor.use { c ->
+            c.map { it.getInt(0) }.firstOrNull() ?: 0
         }
     }
 
@@ -454,9 +448,13 @@ class ShardsRepositoryImpl(
     }
 
     private fun ShardManifest.cacheManifest() {
-        val file = File(updatesCacheDir, CACHE_FILENAME)
-        val cachedRelease = gson.toJson(CachedShardManifest(System.currentTimeMillis(), this))
-        file.writeText(cachedRelease)
+        try {
+            if (!updatesCacheDir.exists()) updatesCacheDir.mkdirs()
+            val file = File(updatesCacheDir, CACHE_FILENAME)
+            val cachedRelease = gson.toJson(CachedShardManifest(System.currentTimeMillis(), this))
+            file.writeText(cachedRelease)
+        } catch (_: Exception) {
+        }
     }
 
 }

@@ -83,23 +83,34 @@ class ShardsDownloadForegroundService : LifecycleService() {
             ACTION_CANCEL_DOWNLOAD -> {
                 shardsCacheRepository.cancelActiveDownload()
                 stopForegroundCompat()
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_FORCE_DOWNLOAD -> {
-                startForegroundWithNotification(
-                    buildProgressNotification("Preparing forced music database download...", 0, 100, true)
-                )
-                runDownload(force = true)
+                if (!startForegroundWithNotification(
+                        buildProgressNotification("Preparing forced music database download...", 0, 100, true)
+                    )
+                ) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                runDownload(force = true, startId = startId)
             }
             else -> {
-                startForegroundWithNotification(
-                    buildProgressNotification("Preparing music database download...", 0, 100, true)
-                )
-                runDownload(force = false)
+                if (downloadJob?.isActive == true) {
+                    return START_NOT_STICKY
+                }
+                if (!startForegroundWithNotification(
+                        buildProgressNotification("Preparing music database download...", 0, 100, true)
+                    )
+                ) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                runDownload(force = false, startId = startId)
             }
         }
-        return START_REDELIVER_INTENT
+        return START_NOT_STICKY
     }
 
     /**
@@ -127,7 +138,7 @@ class ShardsDownloadForegroundService : LifecycleService() {
         stopSelf()
     }
 
-    private fun runDownload(force: Boolean) {
+    private fun runDownload(force: Boolean, startId: Int) {
         if (downloadJob?.isActive == true && !force) return
         downloadJob?.cancel()
         downloadJob = lifecycleScope.launch {
@@ -135,7 +146,7 @@ class ShardsDownloadForegroundService : LifecycleService() {
                 updateNotificationForState(state)
             }
             stopForegroundCompat()
-            stopSelf()
+            stopSelf(startId)
         }
     }
 
@@ -259,8 +270,8 @@ class ShardsDownloadForegroundService : LifecycleService() {
         }
     }
 
-    private fun startForegroundWithNotification(notification: Notification) {
-        try {
+    private fun startForegroundWithNotification(notification: Notification): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     NotificationId.SHARDS_DOWNLOAD.ordinal,
@@ -270,8 +281,10 @@ class ShardsDownloadForegroundService : LifecycleService() {
             } else {
                 startForeground(NotificationId.SHARDS_DOWNLOAD.ordinal, notification)
             }
+            true
         } catch (e: Exception) {
             downloadLogRepository.logError(TAG, "Failed to enter foreground state", e)
+            false
         }
     }
 

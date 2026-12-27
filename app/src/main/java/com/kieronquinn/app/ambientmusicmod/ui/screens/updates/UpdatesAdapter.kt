@@ -345,8 +345,10 @@ class UpdatesAdapter(
         updatesShardsTrackDataLoading.applyMonet()
         updatesShardsIcon.imageTintList = ColorStateList.valueOf(accent)
         updatesShardsCountry.clipToOutline = true
-        val primaryCountry = shards.shardsState.local.selectedCountries.first()
-        updatesShardsCountry.setImageResource(primaryCountry.icon)
+        val primaryCountry = shards.shardsState.local.selectedCountries.firstOrNull()
+        if(primaryCountry != null) {
+            updatesShardsCountry.setImageResource(primaryCountry.icon)
+        }
         updatesShardsCountryExtras.backgroundTintList = chipBackground
         val selectedCount = shards.shardsState.local.selectedCountries.size
         if(selectedCount > 1){
@@ -358,18 +360,10 @@ class UpdatesAdapter(
             updatesShardsCountryExtras.setIconResource(R.drawable.ic_add)
             updatesShardsCountryExtras.text = null
         }
-        whenResumed {
-            updatesShardsUpdate.onClicked().collect { shards.onUpdateClicked(shards.shardsState) }
-        }
-        whenResumed {
-            updatesShardsViewTracks.onClicked().collect { shards.onViewTracksClicked() }
-        }
-        whenResumed {
-            updatesShardsCountry.onClicked().collect { shards.onCountryClicked() }
-        }
-        whenResumed {
-            updatesShardsCountryExtras.onClicked().collect { shards.onAdditionalCountriesClicked() }
-        }
+        updatesShardsUpdate.setOnClickListener { shards.onUpdateClicked(shards.shardsState) }
+        updatesShardsViewTracks.setOnClickListener { shards.onViewTracksClicked() }
+        updatesShardsCountry.setOnClickListener { shards.onCountryClicked() }
+        updatesShardsCountryExtras.setOnClickListener { shards.onAdditionalCountriesClicked() }
     }
 
     private fun ViewHolder.AMM.setup(amm: UpdatesSettingsItem.AMM) = with(binding) {
