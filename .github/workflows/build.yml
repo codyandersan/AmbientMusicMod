@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease --stacktrace --no-daemon
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --stacktrace --no-daemon
 
       - name: Verify Signed APK & Rename
         id: apk
