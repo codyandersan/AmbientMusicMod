@@ -2,7 +2,7 @@ package com.kieronquinn.app.ambientmusicmod.repositories
 
 import android.content.Context
 import android.util.Log
-import com.google.android.as.oss.http.service.AstreaCacheBridge
+import com.google.android.`as`.oss.http.service.AstreaCacheBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow

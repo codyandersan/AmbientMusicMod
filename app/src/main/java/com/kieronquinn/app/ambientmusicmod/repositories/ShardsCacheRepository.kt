@@ -8,7 +8,7 @@ import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.documentfile.provider.DocumentFile
-import com.google.android.as.oss.http.service.AstreaCacheBridge
+import com.google.android.`as`.oss.http.service.AstreaCacheBridge
 import com.google.gson.Gson
 import com.kieronquinn.app.ambientmusicmod.model.shards.SuperpacksManifest
 import com.kieronquinn.app.ambientmusicmod.service.ShardsDownloadForegroundService

@@ -3,7 +3,7 @@ package com.kieronquinn.app.ambientmusicmod.repositories
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
-import com.google.android.as.oss.http.service.AstreaCacheBridge
+import com.google.android.`as`.oss.http.service.AstreaCacheBridge
 import com.google.gson.Gson
 import com.kieronquinn.app.ambientmusicmod.BuildConfig
 import com.kieronquinn.app.ambientmusicmod.PACKAGE_NAME_PAM

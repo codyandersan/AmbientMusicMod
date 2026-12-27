@@ -11,7 +11,7 @@ import android.net.Uri
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
-import com.google.android.as.oss.http.service.AstreaRequestLog
+import com.google.android.`as`.oss.http.service.AstreaRequestLog
 import com.google.gson.Gson
 import com.kieronquinn.app.ambientmusicmod.BuildConfig
 import com.kieronquinn.app.ambientmusicmod.PACKAGE_NAME_PAM
