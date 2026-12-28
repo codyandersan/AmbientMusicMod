@@ -50,21 +50,22 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.GoogleLogger;
 import com.google.protobuf.ByteString;
 
+import java.io.Closeable;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -74,6 +75,8 @@ import io.grpc.Status.Code;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import okhttp3.Call;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -85,6 +88,8 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
   private static final String LOG_TAG = "AstreaHttp";
 
   @VisibleForTesting static final int BUFFER_LENGTH = 8_192;
+  private static final int MAX_REDIRECTS = 5;
+  private static final long THROTTLE_INTERVAL_BYTES = 16_000_000L;
 
   private static final Set<String> ALLOWED_HOSTS =
       ImmutableSet.of(
@@ -140,10 +145,24 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
     // Snapshot config so we use consistent values for a single request.
     PcsHttpConfig config = configReader.getConfig();
 
-    // To suppress an exception in onNext in case the observer was cancelled.
+    // To suppress exceptions in onNext/onError and abort active work if the observer is cancelled.
+    final AtomicBoolean isCancelled = new AtomicBoolean(false);
+    final AtomicReference<Call> activeCallRef = new AtomicReference<>();
+    final AtomicReference<HttpGrpcStreamHandler> activeStreamHandlerRef = new AtomicReference<>();
     if (responseObserver instanceof ServerCallStreamObserver) {
       ((ServerCallStreamObserver<HttpDownloadResponse>) responseObserver)
-          .setOnCancelHandler(() -> {});
+          .setOnCancelHandler(
+              () -> {
+                isCancelled.set(true);
+                Call activeCall = activeCallRef.get();
+                if (activeCall != null) {
+                  activeCall.cancel();
+                }
+                HttpGrpcStreamHandler handler = activeStreamHandlerRef.get();
+                if (handler != null) {
+                  handler.cancel();
+                }
+              });
     }
 
     // 1. Validate HTTPS-only and allowed hosts
@@ -154,7 +173,8 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
       IllegalArgumentException ex = new IllegalArgumentException(errMsg);
       notifyBridgeEvent(url, reqHeadersMap, -1, 0L, startTimeMs, false, "non_https_rejected", ex);
       closePfdQuietly(pfdSnapshot);
-      responseObserver.onError(
+      safeOnError(
+          responseObserver,
           io.grpc.Status.INVALID_ARGUMENT.withDescription(errMsg).asRuntimeException());
       return;
     }
@@ -166,7 +186,8 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
       IllegalArgumentException ex = new IllegalArgumentException(errMsg);
       notifyBridgeEvent(url, reqHeadersMap, -1, 0L, startTimeMs, false, "host_rejected", ex);
       closePfdQuietly(pfdSnapshot);
-      responseObserver.onError(
+      safeOnError(
+          responseObserver,
           io.grpc.Status.PERMISSION_DENIED.withDescription(errMsg).asRuntimeException());
       return;
     }
@@ -177,15 +198,22 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
       File cachedFile = bridgeHandler.getCompletedCacheFile(url);
       if (cachedFile != null && cachedFile.exists() && cachedFile.isFile() && cachedFile.length() > 0) {
         AstreaCacheBridge.recordMetrics(url, true, false);
+        String cachedETag = null;
+        try {
+          cachedETag = bridgeHandler.getCachedETag(url, cachedFile);
+        } catch (Exception e) {
+          Log.w(LOG_TAG, "Failed to get cached ETag for URL '" + url + "'", e);
+        }
         serveFromLocalCache(
             request,
             url,
             reqHeadersMap,
             cachedFile,
-            bridgeHandler.getCachedETag(url, cachedFile),
+            cachedETag,
             config,
             pfdSnapshot,
             responseObserver,
+            isCancelled,
             startTimeMs);
         return;
       }
@@ -205,7 +233,8 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
         AstreaCacheBridge.appendLog(LOG_TAG, missMsg);
         notifyBridgeEvent(
             url, reqHeadersMap, 503, 0L, startTimeMs, false, "cache_miss_queued", null);
-        responseObserver.onError(
+        safeOnError(
+            responseObserver,
             io.grpc.Status.UNAVAILABLE
                 .withDescription("Pack queued in AMM local cache downloader; retry shortly")
                 .asRuntimeException());
@@ -236,247 +265,364 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
                   GrpcStatusProto.packIntoAny(
                       UnrecognizedUrlException.newBuilder().setUrl(url).build()))
               .build();
-      responseObserver.onError(GrpcStatusProto.toStatusRuntimeException(statusProto));
+      safeOnError(responseObserver, GrpcStatusProto.toStatusRuntimeException(statusProto));
       return;
     }
 
-    Request.Builder okRequest = new Request.Builder().url(url);
+    final OkHttpClient noRedirectClient =
+        client.newBuilder().followRedirects(false).followSslRedirects(false).build();
 
-    for (HttpProperty property : request.getRequestPropertyList()) {
-      for (String value : property.getValueList()) {
-        okRequest.addHeader(property.getKey(), value);
-      }
-    }
+    executor.execute(
+        () -> {
+          Response response = null;
+          InputStream bodyStream = null;
+          boolean pfdTransferred = false;
+          boolean streamTransferred = false;
+          long totalBytesRead = 0L;
+          int responseCode = -1;
 
-    Response response;
-    try {
-      response = client.newCall(okRequest.build()).execute();
-    } catch (IOException e) {
-      long duration = SystemClock.elapsedRealtime() - startTimeMs;
-      String errLog =
-          String.format(
-              Locale.US,
-              "HTTP ERROR url=%s duration=%dms error=%s: %s",
-              url,
-              duration,
-              e.getClass().getSimpleName(),
-              e.getMessage());
-      Log.e(LOG_TAG, errLog, e);
-      AstreaCacheBridge.appendLog(LOG_TAG, errLog);
-      notifyBridgeEvent(url, reqHeadersMap, -1, 0L, startTimeMs, false, "network_io_error", e);
-      closePfdQuietly(pfdSnapshot);
-      responseObserver.onError(
-          io.grpc.Status.UNAVAILABLE
-              .withDescription(e.getClass().getSimpleName() + ": " + e.getMessage())
-              .withCause(e)
-              .asRuntimeException());
-      insertNetworkUsageLogRow(networkUsageLogRepository, request, Status.FAILED, 0L);
-      return;
-    }
+          try {
+            if (isCallCancelled(responseObserver, isCancelled)) {
+              logCallCancelledByClient(
+                  null,
+                  networkUsageLogRepository,
+                  request,
+                  reqHeadersMap,
+                  responseCode,
+                  startTimeMs,
+                  0L);
+              return;
+            }
 
-    final int responseCode = response.code();
-    ResponseHeaders.Builder responseHeaders =
-        ResponseHeaders.newBuilder().setResponseCode(responseCode);
-    for (String name : response.headers().names()) {
-      responseHeaders.addHeader(
-          HttpProperty.newBuilder()
-              .setKey(name)
-              .addAllValue(response.headers().values(name))
-              .build());
-    }
+            response =
+                executeWithValidatedRedirects(
+                    noRedirectClient, request, url, activeCallRef, responseObserver, isCancelled);
+            if (response == null) {
+              // Cancelled before or during redirect loop.
+              logCallCancelledByClient(
+                  null,
+                  networkUsageLogRepository,
+                  request,
+                  reqHeadersMap,
+                  responseCode,
+                  startTimeMs,
+                  0L);
+              return;
+            }
 
-    String hdrLog =
-        String.format(
-            Locale.US,
-            "RESPONSE HEADERS url=%s code=%d contentLength=%s contentType=%s",
-            url,
-            responseCode,
-            response.header("Content-Length", "unknown"),
-            response.header("Content-Type", "unknown"));
-    Log.i(LOG_TAG, hdrLog);
-    AstreaCacheBridge.appendLog(LOG_TAG, hdrLog);
-    logger.atInfo().log("Responding with header information for URL '%s' (code %d)", url, responseCode);
-    responseObserver.onNext(
-        HttpDownloadResponse.newBuilder().setResponseHeaders(responseHeaders).build());
+            if (isCallCancelled(responseObserver, isCancelled)) {
+              logCallCancelledByClient(
+                  null,
+                  networkUsageLogRepository,
+                  request,
+                  reqHeadersMap,
+                  response.code(),
+                  startTimeMs,
+                  0L);
+              return;
+            }
 
-    ResponseBody body = response.body();
+            responseCode = response.code();
+            ResponseHeaders.Builder responseHeaders =
+                ResponseHeaders.newBuilder().setResponseCode(responseCode);
+            for (String name : response.headers().names()) {
+              responseHeaders.addHeader(
+                  HttpProperty.newBuilder()
+                      .setKey(name)
+                      .addAllValue(response.headers().values(name))
+                      .build());
+            }
 
-    if (body == null) {
-      closePfdQuietly(pfdSnapshot);
-      long duration = SystemClock.elapsedRealtime() - startTimeMs;
-      String emptyLog =
-          String.format(
-              Locale.US,
-              "EMPTY BODY COMPLETE url=%s code=%d duration=%dms",
-              url,
-              responseCode,
-              duration);
-      Log.i(LOG_TAG, emptyLog);
-      AstreaCacheBridge.appendLog(LOG_TAG, emptyLog);
-      notifyBridgeEvent(url, reqHeadersMap, responseCode, 0L, startTimeMs, false, "empty_body", null);
-      responseObserver.onCompleted();
-      insertNetworkUsageLogRow(networkUsageLogRepository, request, Status.SUCCEEDED, 0L);
-      return;
-    }
-
-    final ParcelFileDescriptor pfd = config.writeToPfd() ? pfdSnapshot : null;
-    if (config.onReadyHandlerEnabled() && pfd == null && responseObserver instanceof ServerCallStreamObserver) {
-      // Only use onReadyHandler if it is enabled by flag AND we have not received a direct pfd.
-      ServerCallStreamObserver<HttpDownloadResponse> serverStreamObserver =
-          (ServerCallStreamObserver<HttpDownloadResponse>) responseObserver;
-
-      Runnable onReadyHandler =
-          new HttpGrpcStreamHandler(
-              request,
-              reqHeadersMap,
-              responseCode,
-              startTimeMs,
-              serverStreamObserver,
-              body.byteStream(),
-              config.ipcStreamingThrottleMs(),
-              executor,
-              networkUsageLogRepository);
-      serverStreamObserver.setOnReadyHandler(onReadyHandler);
-      // First call is required to be manual as per GRPC docs.
-      onReadyHandler.run();
-    } else {
-      executor.execute(
-          new Runnable() {
-            private long totalBytesRead = 0;
-
-            @Override
-            public void run() {
-              try (InputStream is = body.byteStream();
-                  OutputStream os =
-                      (pfd == null) ? null : new ParcelFileDescriptor.AutoCloseOutputStream(pfd)) {
-                byte[] buffer = new byte[BUFFER_LENGTH];
-
-                while (true) {
-                  if (responseObserver instanceof ServerCallStreamObserver
-                      && ((ServerCallStreamObserver<HttpDownloadResponse>) responseObserver)
-                          .isCancelled()) {
-                    logCallCancelledByClient(
-                        null,
-                        networkUsageLogRepository,
-                        request,
-                        reqHeadersMap,
-                        responseCode,
-                        startTimeMs,
-                        totalBytesRead);
-                    return;
-                  }
-                  int bytesRead = is.read(buffer);
-                  if (bytesRead == -1) {
-                    break;
-                  }
-
-                  if (bytesRead > 0) {
-                    totalBytesRead += bytesRead;
-                    if (os != null) {
-                      os.write(buffer, 0, bytesRead);
-                    } else {
-                      responseObserver.onNext(
-                          HttpDownloadResponse.newBuilder()
-                              .setResponseBodyChunk(
-                                  ResponseBodyChunk.newBuilder()
-                                      .setResponseBytes(ByteString.copyFrom(buffer, 0, bytesRead))
-                                      .build())
-                              .build());
-                    }
-                  }
-                }
-
-                if (os != null) {
-                  os.flush();
-                }
-
-                long duration = SystemClock.elapsedRealtime() - startTimeMs;
-                String doneLog =
-                    String.format(
-                        Locale.US,
-                        "[pfd-write] DOWNLOAD COMPLETE url=%s code=%d bytes=%d duration=%dms",
-                        url,
-                        responseCode,
-                        totalBytesRead,
-                        duration);
-                Log.i(LOG_TAG, doneLog);
-                AstreaCacheBridge.appendLog(LOG_TAG, doneLog);
-                logger.atInfo().log(
-                    "[pfd-write] DOWNLOAD COMPLETE: Downloaded %d bytes from URL [%s] in %d ms.",
-                    totalBytesRead, url, duration);
-                notifyBridgeEvent(
+            String hdrLog =
+                String.format(
+                    Locale.US,
+                    "RESPONSE HEADERS url=%s code=%d contentLength=%s contentType=%s",
                     url,
+                    responseCode,
+                    response.header("Content-Length", "unknown"),
+                    response.header("Content-Type", "unknown"));
+            Log.i(LOG_TAG, hdrLog);
+            AstreaCacheBridge.appendLog(LOG_TAG, hdrLog);
+            logger.atInfo().log(
+                "Responding with header information for URL '%s' (code %d)", url, responseCode);
+            responseObserver.onNext(
+                HttpDownloadResponse.newBuilder().setResponseHeaders(responseHeaders).build());
+
+            ResponseBody body = response.body();
+            if (body == null) {
+              long duration = SystemClock.elapsedRealtime() - startTimeMs;
+              String emptyLog =
+                  String.format(
+                      Locale.US,
+                      "EMPTY BODY COMPLETE url=%s code=%d duration=%dms",
+                      url,
+                      responseCode,
+                      duration);
+              Log.i(LOG_TAG, emptyLog);
+              AstreaCacheBridge.appendLog(LOG_TAG, emptyLog);
+              notifyBridgeEvent(
+                  url, reqHeadersMap, responseCode, 0L, startTimeMs, false, "empty_body", null);
+              safeOnCompleted(responseObserver);
+              insertNetworkUsageLogRow(networkUsageLogRepository, request, Status.SUCCEEDED, 0L);
+              return;
+            }
+
+            final ParcelFileDescriptor pfd = config.writeToPfd() ? pfdSnapshot : null;
+            if (!config.writeToPfd()) {
+              closePfdQuietly(pfdSnapshot);
+              pfdTransferred = true;
+            }
+
+            if (config.onReadyHandlerEnabled()
+                && pfd == null
+                && responseObserver instanceof ServerCallStreamObserver) {
+              ServerCallStreamObserver<HttpDownloadResponse> serverStreamObserver =
+                  (ServerCallStreamObserver<HttpDownloadResponse>) responseObserver;
+
+              HttpGrpcStreamHandler onReadyHandler =
+                  new HttpGrpcStreamHandler(
+                      request,
+                      reqHeadersMap,
+                      responseCode,
+                      startTimeMs,
+                      serverStreamObserver,
+                      response,
+                      body.byteStream(),
+                      config.ipcStreamingThrottleMs(),
+                      executor,
+                      networkUsageLogRepository);
+              activeStreamHandlerRef.set(onReadyHandler);
+              streamTransferred = true;
+              serverStreamObserver.setOnReadyHandler(onReadyHandler);
+              if (isCallCancelled(responseObserver, isCancelled)) {
+                onReadyHandler.cancel();
+                logCallCancelledByClient(
+                    null,
+                    networkUsageLogRepository,
+                    request,
                     reqHeadersMap,
                     responseCode,
-                    totalBytesRead,
                     startTimeMs,
-                    false,
-                    "network_stream_complete",
-                    null);
-                responseObserver.onCompleted();
-                insertNetworkUsageLogRow(
-                    networkUsageLogRepository, request, Status.SUCCEEDED, totalBytesRead);
-              } catch (IOException e) {
-                long duration = SystemClock.elapsedRealtime() - startTimeMs;
-                String errLog =
-                    String.format(
-                        Locale.US,
-                        "[pfd-write] IO ERROR url=%s code=%d bytesSoFar=%d duration=%dms error=%s: %s",
-                        url,
-                        responseCode,
-                        totalBytesRead,
-                        duration,
-                        e.getClass().getSimpleName(),
-                        e.getMessage());
-                Log.w(LOG_TAG, errLog, e);
-                AstreaCacheBridge.appendLog(LOG_TAG, errLog);
-                logger.atWarning().withCause(e).log(
-                    "Failed performing IO operation while handling URL '%s'", url);
-                notifyBridgeEvent(
-                    url,
-                    reqHeadersMap,
-                    responseCode,
-                    totalBytesRead,
-                    startTimeMs,
-                    false,
-                    "stream_io_error",
-                    e);
-                responseObserver.onError(
-                    io.grpc.Status.UNAVAILABLE
-                        .withDescription(e.getClass().getSimpleName() + ": " + e.getMessage())
-                        .withCause(e)
-                        .asRuntimeException());
-                insertNetworkUsageLogRow(
-                    networkUsageLogRepository, request, Status.FAILED, totalBytesRead);
-              } catch (StatusRuntimeException e) {
-                if (responseObserver instanceof ServerCallStreamObserver
-                    && ((ServerCallStreamObserver<?>) responseObserver).isCancelled()) {
+                    0L);
+                return;
+              }
+              // First call is required to be manual as per GRPC docs.
+              onReadyHandler.run();
+              return;
+            }
+
+            bodyStream = body.byteStream();
+            OutputStream os = null;
+            if (pfd != null) {
+              os = new ParcelFileDescriptor.AutoCloseOutputStream(pfd);
+              pfdTransferred = true;
+            }
+            try (OutputStream out = os) {
+              byte[] buffer = new byte[BUFFER_LENGTH];
+
+              while (true) {
+                if (isCallCancelled(responseObserver, isCancelled)) {
                   logCallCancelledByClient(
-                      e,
+                      null,
                       networkUsageLogRepository,
                       request,
                       reqHeadersMap,
                       responseCode,
                       startTimeMs,
                       totalBytesRead);
-                } else {
-                  notifyBridgeEvent(
-                      url,
-                      reqHeadersMap,
-                      responseCode,
-                      totalBytesRead,
-                      startTimeMs,
-                      false,
-                      "grpc_status_exception",
-                      e);
-                  responseObserver.onError(e);
-                  insertNetworkUsageLogRow(
-                      networkUsageLogRepository, request, Status.FAILED, totalBytesRead);
+                  return;
+                }
+                int bytesRead = bodyStream.read(buffer);
+                if (bytesRead == -1) {
+                  break;
+                }
+
+                if (bytesRead > 0) {
+                  totalBytesRead += bytesRead;
+                  if (out != null) {
+                    out.write(buffer, 0, bytesRead);
+                  } else {
+                    responseObserver.onNext(
+                        HttpDownloadResponse.newBuilder()
+                            .setResponseBodyChunk(
+                                ResponseBodyChunk.newBuilder()
+                                    .setResponseBytes(ByteString.copyFrom(buffer, 0, bytesRead))
+                                    .build())
+                            .build());
+                  }
                 }
               }
+
+              if (out != null) {
+                out.flush();
+              }
+
+              long duration = SystemClock.elapsedRealtime() - startTimeMs;
+              String doneLog =
+                  String.format(
+                      Locale.US,
+                      "[pfd-write] DOWNLOAD COMPLETE url=%s code=%d bytes=%d duration=%dms",
+                      url,
+                      responseCode,
+                      totalBytesRead,
+                      duration);
+              Log.i(LOG_TAG, doneLog);
+              AstreaCacheBridge.appendLog(LOG_TAG, doneLog);
+              logger.atInfo().log(
+                  "[pfd-write] DOWNLOAD COMPLETE: Downloaded %d bytes from URL [%s] in %d ms.",
+                  totalBytesRead, url, duration);
+              notifyBridgeEvent(
+                  url,
+                  reqHeadersMap,
+                  responseCode,
+                  totalBytesRead,
+                  startTimeMs,
+                  false,
+                  "network_stream_complete",
+                  null);
+              safeOnCompleted(responseObserver);
+              insertNetworkUsageLogRow(
+                  networkUsageLogRepository, request, Status.SUCCEEDED, totalBytesRead);
             }
-          });
-    }
+          } catch (RedirectRejectedException e) {
+            String errMsg = e.getMessage() != null ? e.getMessage() : "Redirect rejected";
+            Log.w(LOG_TAG, errMsg);
+            AstreaCacheBridge.appendLog(LOG_TAG, errMsg);
+            notifyBridgeEvent(
+                url, reqHeadersMap, -1, totalBytesRead, startTimeMs, false, "redirect_rejected", e);
+            safeOnError(
+                responseObserver, e.status.withDescription(errMsg).withCause(e).asRuntimeException());
+            insertNetworkUsageLogRow(
+                networkUsageLogRepository, request, Status.FAILED, totalBytesRead);
+          } catch (IOException e) {
+            if (isCallCancelled(responseObserver, isCancelled)) {
+              logCallCancelledByClient(
+                  e,
+                  networkUsageLogRepository,
+                  request,
+                  reqHeadersMap,
+                  responseCode,
+                  startTimeMs,
+                  totalBytesRead);
+            } else if (responseCode < 0) {
+              long duration = SystemClock.elapsedRealtime() - startTimeMs;
+              String errLog =
+                  String.format(
+                      Locale.US,
+                      "HTTP ERROR url=%s duration=%dms error=%s: %s",
+                      url,
+                      duration,
+                      e.getClass().getSimpleName(),
+                      e.getMessage());
+              Log.e(LOG_TAG, errLog, e);
+              AstreaCacheBridge.appendLog(LOG_TAG, errLog);
+              notifyBridgeEvent(
+                  url, reqHeadersMap, -1, 0L, startTimeMs, false, "network_io_error", e);
+              safeOnError(
+                  responseObserver,
+                  io.grpc.Status.UNAVAILABLE
+                      .withDescription(e.getClass().getSimpleName() + ": " + e.getMessage())
+                      .withCause(e)
+                      .asRuntimeException());
+              insertNetworkUsageLogRow(networkUsageLogRepository, request, Status.FAILED, 0L);
+            } else {
+              long duration = SystemClock.elapsedRealtime() - startTimeMs;
+              String errLog =
+                  String.format(
+                      Locale.US,
+                      "[pfd-write] IO ERROR url=%s code=%d bytesSoFar=%d duration=%dms error=%s: %s",
+                      url,
+                      responseCode,
+                      totalBytesRead,
+                      duration,
+                      e.getClass().getSimpleName(),
+                      e.getMessage());
+              Log.w(LOG_TAG, errLog, e);
+              AstreaCacheBridge.appendLog(LOG_TAG, errLog);
+              logger.atWarning().withCause(e).log(
+                  "Failed performing IO operation while handling URL '%s'", url);
+              notifyBridgeEvent(
+                  url,
+                  reqHeadersMap,
+                  responseCode,
+                  totalBytesRead,
+                  startTimeMs,
+                  false,
+                  "stream_io_error",
+                  e);
+              safeOnError(
+                  responseObserver,
+                  io.grpc.Status.UNAVAILABLE
+                      .withDescription(e.getClass().getSimpleName() + ": " + e.getMessage())
+                      .withCause(e)
+                      .asRuntimeException());
+              insertNetworkUsageLogRow(
+                  networkUsageLogRepository, request, Status.FAILED, totalBytesRead);
+            }
+          } catch (StatusRuntimeException e) {
+            if (isCallCancelled(responseObserver, isCancelled)) {
+              logCallCancelledByClient(
+                  e,
+                  networkUsageLogRepository,
+                  request,
+                  reqHeadersMap,
+                  responseCode,
+                  startTimeMs,
+                  totalBytesRead);
+            } else {
+              notifyBridgeEvent(
+                  url,
+                  reqHeadersMap,
+                  responseCode,
+                  totalBytesRead,
+                  startTimeMs,
+                  false,
+                  "grpc_status_exception",
+                  e);
+              safeOnError(responseObserver, e);
+              insertNetworkUsageLogRow(
+                  networkUsageLogRepository, request, Status.FAILED, totalBytesRead);
+            }
+          } catch (RuntimeException e) {
+            if (isCallCancelled(responseObserver, isCancelled)) {
+              logCallCancelledByClient(
+                  e,
+                  networkUsageLogRepository,
+                  request,
+                  reqHeadersMap,
+                  responseCode,
+                  startTimeMs,
+                  totalBytesRead);
+            } else {
+              notifyBridgeEvent(
+                  url,
+                  reqHeadersMap,
+                  responseCode,
+                  totalBytesRead,
+                  startTimeMs,
+                  false,
+                  "unexpected_runtime_error",
+                  e);
+              safeOnError(
+                  responseObserver,
+                  io.grpc.Status.INTERNAL
+                      .withDescription(e.getClass().getSimpleName() + ": " + e.getMessage())
+                      .withCause(e)
+                      .asRuntimeException());
+              insertNetworkUsageLogRow(
+                  networkUsageLogRepository, request, Status.FAILED, totalBytesRead);
+            }
+          } finally {
+            activeCallRef.set(null);
+            if (!streamTransferred) {
+              closeQuietly(bodyStream);
+              closeQuietly(response);
+            }
+            if (!pfdTransferred) {
+              closePfdQuietly(pfdSnapshot);
+            }
+          }
+        });
   }
 
   /**
@@ -493,6 +639,7 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
       PcsHttpConfig config,
       @Nullable ParcelFileDescriptor pfdSnapshot,
       StreamObserver<HttpDownloadResponse> responseObserver,
+      AtomicBoolean isCancelled,
       long startTimeMs) {
     final long fileLength = cachedFile.length();
     final String etag =
@@ -518,12 +665,96 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
           startOffset = parsedRange[0];
           endOffset = parsedRange[1];
           isPartial = true;
+        } else {
+          closePfdQuietly(pfdSnapshot);
+          ResponseHeaders rangeNotSatisfiableHeaders =
+              ResponseHeaders.newBuilder()
+                  .setResponseCode(416)
+                  .addHeader(
+                      HttpProperty.newBuilder()
+                          .setKey("Content-Length")
+                          .addValue("0")
+                          .build())
+                  .addHeader(
+                      HttpProperty.newBuilder()
+                          .setKey("Content-Type")
+                          .addValue(contentType)
+                          .build())
+                  .addHeader(
+                      HttpProperty.newBuilder()
+                          .setKey("Accept-Ranges")
+                          .addValue("bytes")
+                          .build())
+                  .addHeader(
+                      HttpProperty.newBuilder()
+                          .setKey("ETag")
+                          .addValue(etag)
+                          .build())
+                  .addHeader(
+                      HttpProperty.newBuilder()
+                          .setKey("Content-Range")
+                          .addValue(String.format(Locale.US, "bytes */%d", fileLength))
+                          .build())
+                  .build();
+          String msg416 =
+              String.format(
+                  Locale.US,
+                  "CACHE HIT 416 url=%s range='%s' fileLength=%d",
+                  url,
+                  rangeHeader,
+                  fileLength);
+          Log.w(LOG_TAG, msg416);
+          AstreaCacheBridge.appendLog(LOG_TAG, msg416);
+          notifyBridgeEvent(
+              url, reqHeadersMap, 416, 0L, startTimeMs, true, "range_not_satisfiable", null);
+          try {
+            responseObserver.onNext(
+                HttpDownloadResponse.newBuilder()
+                    .setResponseHeaders(rangeNotSatisfiableHeaders)
+                    .build());
+          } catch (IllegalStateException ignored) {
+          }
+          safeOnCompleted(responseObserver);
+          insertNetworkUsageLogRow(networkUsageLogRepository, request, Status.SUCCEEDED, 0L);
+          return;
         }
       }
     }
 
     final long contentLength = (fileLength == 0) ? 0 : (endOffset - startOffset + 1L);
     final int statusCode = isPartial ? 206 : 200;
+
+    // Open and seek the cache file BEFORE sending 200/206 response headers.
+    final RandomAccessFile openedRaf;
+    try {
+      openedRaf = new RandomAccessFile(cachedFile, "r");
+      if (startOffset > 0) {
+        openedRaf.seek(startOffset);
+      }
+    } catch (IOException e) {
+      closePfdQuietly(pfdSnapshot);
+      long duration = SystemClock.elapsedRealtime() - startTimeMs;
+      String errMsg =
+          String.format(
+              Locale.US,
+              "CACHE HIT OPEN ERROR url=%s duration=%dms error=%s: %s",
+              url,
+              duration,
+              e.getClass().getSimpleName(),
+              e.getMessage());
+      Log.e(LOG_TAG, errMsg, e);
+      AstreaCacheBridge.appendLog(LOG_TAG, errMsg);
+      notifyBridgeEvent(
+          url, reqHeadersMap, -1, 0L, startTimeMs, true, "cache_open_error", e);
+      safeOnError(
+          responseObserver,
+          io.grpc.Status.INTERNAL
+              .withDescription("Cache file open failed: " + e.getMessage())
+              .withCause(e)
+              .asRuntimeException());
+      insertNetworkUsageLogRow(networkUsageLogRepository, request, Status.FAILED, 0L);
+      return;
+    }
 
     ResponseHeaders.Builder headersBuilder =
         ResponseHeaders.newBuilder()
@@ -559,115 +790,230 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
               .build());
     }
 
-    responseObserver.onNext(
-        HttpDownloadResponse.newBuilder().setResponseHeaders(headersBuilder.build()).build());
-
     final ParcelFileDescriptor pfd = config.writeToPfd() ? pfdSnapshot : null;
+    if (!config.writeToPfd()) {
+      closePfdQuietly(pfdSnapshot);
+    }
+
+    try {
+      responseObserver.onNext(
+          HttpDownloadResponse.newBuilder().setResponseHeaders(headersBuilder.build()).build());
+    } catch (RuntimeException e) {
+      closeQuietly(openedRaf);
+      closePfdQuietly(pfd);
+      notifyBridgeEvent(
+          url, reqHeadersMap, statusCode, 0L, startTimeMs, true, "cache_header_send_error", e);
+      safeOnError(responseObserver, e);
+      return;
+    }
+
     final long finalStartOffset = startOffset;
     final long finalContentLength = contentLength;
 
-    executor.execute(
-        () -> {
-          long bytesWritten = 0L;
-          try (RandomAccessFile raf = new RandomAccessFile(cachedFile, "r");
-              OutputStream os =
-                  (pfd == null) ? null : new ParcelFileDescriptor.AutoCloseOutputStream(pfd)) {
-            if (finalStartOffset > 0) {
-              raf.seek(finalStartOffset);
-            }
-            byte[] buffer = new byte[BUFFER_LENGTH];
-            long remaining = finalContentLength;
-            while (remaining > 0) {
-              if (responseObserver instanceof ServerCallStreamObserver
-                  && ((ServerCallStreamObserver<?>) responseObserver).isCancelled()) {
-                logCallCancelledByClient(
-                    null,
-                    networkUsageLogRepository,
-                    request,
-                    reqHeadersMap,
-                    statusCode,
-                    startTimeMs,
-                    bytesWritten);
-                return;
-              }
-              int toRead = (int) Math.min(buffer.length, remaining);
-              int read = raf.read(buffer, 0, toRead);
-              if (read == -1) {
-                break;
-              }
-              if (read > 0) {
-                if (os != null) {
-                  os.write(buffer, 0, read);
-                } else {
-                  responseObserver.onNext(
-                      HttpDownloadResponse.newBuilder()
-                          .setResponseBodyChunk(
-                              ResponseBodyChunk.newBuilder()
-                                  .setResponseBytes(ByteString.copyFrom(buffer, 0, read))
-                                  .build())
-                          .build());
+    try {
+      executor.execute(
+          () -> {
+            long bytesWritten = 0L;
+            try (RandomAccessFile raf = openedRaf;
+                OutputStream os =
+                    (pfd == null) ? null : new ParcelFileDescriptor.AutoCloseOutputStream(pfd)) {
+              byte[] buffer = new byte[BUFFER_LENGTH];
+              long remaining = finalContentLength;
+              while (remaining > 0) {
+                if (isCallCancelled(responseObserver, isCancelled)) {
+                  logCallCancelledByClient(
+                      null,
+                      networkUsageLogRepository,
+                      request,
+                      reqHeadersMap,
+                      statusCode,
+                      startTimeMs,
+                      bytesWritten);
+                  return;
                 }
-                bytesWritten += read;
-                remaining -= read;
+                int toRead = (int) Math.min(buffer.length, remaining);
+                int read = raf.read(buffer, 0, toRead);
+                if (read == -1) {
+                  break;
+                }
+                if (read > 0) {
+                  if (os != null) {
+                    os.write(buffer, 0, read);
+                  } else {
+                    responseObserver.onNext(
+                        HttpDownloadResponse.newBuilder()
+                            .setResponseBodyChunk(
+                                ResponseBodyChunk.newBuilder()
+                                    .setResponseBytes(ByteString.copyFrom(buffer, 0, read))
+                                    .build())
+                            .build());
+                  }
+                  bytesWritten += read;
+                  remaining -= read;
+                }
               }
+              if (os != null) {
+                os.flush();
+              }
+              long duration = SystemClock.elapsedRealtime() - startTimeMs;
+              String hitMsg =
+                  String.format(
+                      Locale.US,
+                      "CACHE HIT COMPLETE url=%s status=%d bytes=%d/%d (offset=%d) duration=%dms",
+                      url,
+                      statusCode,
+                      bytesWritten,
+                      fileLength,
+                      finalStartOffset,
+                      duration);
+              Log.i(LOG_TAG, hitMsg);
+              AstreaCacheBridge.appendLog(LOG_TAG, hitMsg);
+              notifyBridgeEvent(
+                  url,
+                  reqHeadersMap,
+                  statusCode,
+                  bytesWritten,
+                  startTimeMs,
+                  true,
+                  "served_from_local_cache",
+                  null);
+              safeOnCompleted(responseObserver);
+              insertNetworkUsageLogRow(
+                  networkUsageLogRepository, request, Status.SUCCEEDED, bytesWritten);
+            } catch (Exception e) {
+              long duration = SystemClock.elapsedRealtime() - startTimeMs;
+              String errMsg =
+                  String.format(
+                      Locale.US,
+                      "CACHE HIT STREAM ERROR url=%s bytes=%d duration=%dms error=%s: %s",
+                      url,
+                      bytesWritten,
+                      duration,
+                      e.getClass().getSimpleName(),
+                      e.getMessage());
+              Log.e(LOG_TAG, errMsg, e);
+              AstreaCacheBridge.appendLog(LOG_TAG, errMsg);
+              notifyBridgeEvent(
+                  url,
+                  reqHeadersMap,
+                  statusCode,
+                  bytesWritten,
+                  startTimeMs,
+                  true,
+                  "cache_stream_error",
+                  e);
+              safeOnError(
+                  responseObserver,
+                  io.grpc.Status.INTERNAL
+                      .withDescription("Cache stream failed: " + e.getMessage())
+                      .withCause(e)
+                      .asRuntimeException());
+              insertNetworkUsageLogRow(
+                  networkUsageLogRepository, request, Status.FAILED, bytesWritten);
             }
-            if (os != null) {
-              os.flush();
-            }
-            long duration = SystemClock.elapsedRealtime() - startTimeMs;
-            String hitMsg =
-                String.format(
-                    Locale.US,
-                    "CACHE HIT COMPLETE url=%s status=%d bytes=%d/%d (offset=%d) duration=%dms",
-                    url,
-                    statusCode,
-                    bytesWritten,
-                    fileLength,
-                    finalStartOffset,
-                    duration);
-            Log.i(LOG_TAG, hitMsg);
-            AstreaCacheBridge.appendLog(LOG_TAG, hitMsg);
-            notifyBridgeEvent(
-                url,
-                reqHeadersMap,
-                statusCode,
-                bytesWritten,
-                startTimeMs,
-                true,
-                "served_from_local_cache",
-                null);
-            responseObserver.onCompleted();
-            insertNetworkUsageLogRow(
-                networkUsageLogRepository, request, Status.SUCCEEDED, bytesWritten);
-          } catch (Exception e) {
-            long duration = SystemClock.elapsedRealtime() - startTimeMs;
-            String errMsg =
-                String.format(
-                    Locale.US,
-                    "CACHE HIT STREAM ERROR url=%s bytes=%d duration=%dms error=%s: %s",
-                    url,
-                    bytesWritten,
-                    duration,
-                    e.getClass().getSimpleName(),
-                    e.getMessage());
-            Log.e(LOG_TAG, errMsg, e);
-            AstreaCacheBridge.appendLog(LOG_TAG, errMsg);
-            notifyBridgeEvent(
-                url,
-                reqHeadersMap,
-                statusCode,
-                bytesWritten,
-                startTimeMs,
-                true,
-                "cache_stream_error",
-                e);
-            responseObserver.onError(
-                io.grpc.Status.INTERNAL
-                    .withDescription("Cache stream failed: " + e.getMessage())
-                    .withCause(e)
-                    .asRuntimeException());
-          }
-        });
+          });
+    } catch (RuntimeException e) {
+      closeQuietly(openedRaf);
+      closePfdQuietly(pfd);
+      safeOnError(
+          responseObserver,
+          io.grpc.Status.INTERNAL
+              .withDescription("Failed to schedule cache stream: " + e.getMessage())
+              .withCause(e)
+              .asRuntimeException());
+    }
+  }
+
+  private static Response executeWithValidatedRedirects(
+      OkHttpClient noRedirectClient,
+      HttpDownloadRequest request,
+      String initialUrl,
+      AtomicReference<Call> activeCallRef,
+      StreamObserver<HttpDownloadResponse> responseObserver,
+      AtomicBoolean isCancelled)
+      throws IOException, RedirectRejectedException {
+    String currentUrl = initialUrl;
+    for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (isCallCancelled(responseObserver, isCancelled)) {
+        return null;
+      }
+      Request.Builder okRequest = new Request.Builder().url(currentUrl);
+      boolean crossHost = hop > 0 && !isSameHost(initialUrl, currentUrl);
+      for (HttpProperty property : request.getRequestPropertyList()) {
+        String key = property.getKey();
+        if (crossHost
+            && (key.equalsIgnoreCase("Authorization") || key.equalsIgnoreCase("Cookie"))) {
+          continue;
+        }
+        if (key.equalsIgnoreCase("Host")) {
+          continue;
+        }
+        for (String value : property.getValueList()) {
+          okRequest.addHeader(key, value);
+        }
+      }
+
+      Call call = noRedirectClient.newCall(okRequest.build());
+      activeCallRef.set(call);
+      if (isCallCancelled(responseObserver, isCancelled)) {
+        call.cancel();
+        return null;
+      }
+
+      Response response = call.execute();
+      if (!isRedirectStatus(response.code())) {
+        return response;
+      }
+
+      String location = response.header("Location");
+      if (location == null || location.isEmpty()) {
+        return response;
+      }
+
+      HttpUrl resolved = response.request().url().resolve(location);
+      closeQuietly(response);
+      if (resolved == null) {
+        throw new RedirectRejectedException(
+            io.grpc.Status.INVALID_ARGUMENT,
+            "Invalid redirect Location header: " + location);
+      }
+
+      String nextUrl = resolved.toString();
+      if (!isValidHttpsUrl(nextUrl)) {
+        throw new RedirectRejectedException(
+            io.grpc.Status.INVALID_ARGUMENT,
+            "Rejecting non-HTTPS redirect URL: '" + nextUrl + "'");
+      }
+      if (!isAllowedHost(nextUrl)) {
+        throw new RedirectRejectedException(
+            io.grpc.Status.PERMISSION_DENIED,
+            "Rejecting redirect to disallowed host for URL: '" + nextUrl + "'");
+      }
+      currentUrl = nextUrl;
+    }
+
+    throw new RedirectRejectedException(
+        io.grpc.Status.INVALID_ARGUMENT,
+        "Too many redirects (>" + MAX_REDIRECTS + ") for URL: '" + initialUrl + "'");
+  }
+
+  private static boolean isRedirectStatus(int code) {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+  }
+
+  private static boolean isSameHost(String urlA, String urlB) {
+    HttpUrl a = HttpUrl.parse(urlA);
+    HttpUrl b = HttpUrl.parse(urlB);
+    return a != null && b != null && a.host().equalsIgnoreCase(b.host());
+  }
+
+  private static final class RedirectRejectedException extends Exception {
+    final io.grpc.Status status;
+
+    RedirectRejectedException(io.grpc.Status status, String message) {
+      super(message);
+      this.status = status;
+    }
   }
 
   /**
@@ -715,21 +1061,85 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
     if (!isValidHttpsUrl(url)) {
       return false;
     }
+    String host = null;
     try {
       Uri uri = Uri.parse(url);
-      String host = uri.getHost();
-      if (host == null) {
-        // Fallback manual host parse for JVM unit tests where android.net.Uri might be stubbed
-        String withoutScheme = url.substring("https://".length());
-        int slashIdx = withoutScheme.indexOf('/');
-        host = (slashIdx >= 0) ? withoutScheme.substring(0, slashIdx) : withoutScheme;
+      host = uri.getHost();
+    } catch (Exception ignored) {
+      // Fallback manual host parse for JVM unit tests where android.net.Uri might be stubbed.
+    }
+    if (host == null || host.isEmpty()) {
+      host = extractFallbackHost(url);
+    }
+    return ALLOWED_HOSTS.contains(host.toLowerCase(Locale.US));
+  }
+
+  private static String extractFallbackHost(String url) {
+    String withoutScheme = url.substring("https://".length());
+    int endIdx = withoutScheme.length();
+    int slashIdx = withoutScheme.indexOf('/');
+    if (slashIdx >= 0 && slashIdx < endIdx) {
+      endIdx = slashIdx;
+    }
+    int queryIdx = withoutScheme.indexOf('?');
+    if (queryIdx >= 0 && queryIdx < endIdx) {
+      endIdx = queryIdx;
+    }
+    int fragIdx = withoutScheme.indexOf('#');
+    if (fragIdx >= 0 && fragIdx < endIdx) {
+      endIdx = fragIdx;
+    }
+    String authority = withoutScheme.substring(0, endIdx);
+    int atIdx = authority.lastIndexOf('@');
+    if (atIdx >= 0) {
+      authority = authority.substring(atIdx + 1);
+    }
+    if (authority.startsWith("[")) {
+      int closeBracket = authority.indexOf(']');
+      if (closeBracket >= 0) {
+        authority = authority.substring(0, closeBracket + 1);
       }
-      return ALLOWED_HOSTS.contains(host.toLowerCase(Locale.US));
-    } catch (Exception e) {
-      String withoutScheme = url.substring("https://".length());
-      int slashIdx = withoutScheme.indexOf('/');
-      String host = (slashIdx >= 0) ? withoutScheme.substring(0, slashIdx) : withoutScheme;
-      return ALLOWED_HOSTS.contains(host.toLowerCase(Locale.US));
+    } else {
+      int colonIdx = authority.lastIndexOf(':');
+      if (colonIdx >= 0) {
+        authority = authority.substring(0, colonIdx);
+      }
+    }
+    return authority;
+  }
+
+  private static boolean isCallCancelled(
+      StreamObserver<HttpDownloadResponse> responseObserver, AtomicBoolean isCancelled) {
+    if (isCancelled.get()) {
+      return true;
+    }
+    return responseObserver instanceof ServerCallStreamObserver
+        && ((ServerCallStreamObserver<?>) responseObserver).isCancelled();
+  }
+
+  private static void safeOnError(
+      StreamObserver<HttpDownloadResponse> responseObserver, Throwable error) {
+    try {
+      responseObserver.onError(error);
+    } catch (IllegalStateException ignored) {
+      // Observer was already closed or cancelled.
+    }
+  }
+
+  private static void safeOnCompleted(StreamObserver<HttpDownloadResponse> responseObserver) {
+    try {
+      responseObserver.onCompleted();
+    } catch (IllegalStateException ignored) {
+      // Observer was already closed or cancelled.
+    }
+  }
+
+  private static void closeQuietly(@Nullable Closeable closeable) {
+    if (closeable != null) {
+      try {
+        closeable.close();
+      } catch (IOException ignored) {
+      }
     }
   }
 
@@ -866,18 +1276,26 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
 
   private static class HttpGrpcStreamHandler implements Runnable {
     private final AtomicLong totalBytesRead = new AtomicLong(0);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Object stateLock = new Object();
 
-    @GuardedBy("this")
+    @GuardedBy("stateLock")
+    private boolean isRunning = false;
+
+    @GuardedBy("stateLock")
+    private boolean rerunRequested = false;
+
+    // Accessed only by the single active drainStream() execution on backgroundExecutor.
     private final byte[] buffer = new byte[BUFFER_LENGTH];
-
-    @GuardedBy("this")
     private int bytesPendingToBeSent = 0;
+    private long nextThrottleAtBytes = THROTTLE_INTERVAL_BYTES;
 
     private final HttpDownloadRequest request;
     private final Map<String, List<String>> reqHeadersMap;
     private final int responseCode;
     private final long startTimeMs;
     private final ServerCallStreamObserver<HttpDownloadResponse> responseObserver;
+    private final Response response;
     private final InputStream bodyStream;
     private final int ipcStreamingThrottleMs;
     private final Executor backgroundExecutor;
@@ -889,6 +1307,7 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
         int responseCode,
         long startTimeMs,
         ServerCallStreamObserver<HttpDownloadResponse> serverStreamObserver,
+        Response response,
         InputStream is,
         int ipcStreamingThrottleMs,
         Executor executor,
@@ -898,126 +1317,130 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
       this.responseCode = responseCode;
       this.startTimeMs = startTimeMs;
       this.responseObserver = serverStreamObserver;
+      this.response = response;
       this.bodyStream = is;
       this.ipcStreamingThrottleMs = ipcStreamingThrottleMs;
       this.backgroundExecutor = executor;
       this.networkUsageLogRepository = networkUsageLogRepository;
     }
 
+    public void cancel() {
+      if (closed.compareAndSet(false, true)) {
+        closeQuietly(bodyStream);
+        closeQuietly(response);
+      }
+    }
+
     @Override
-    public synchronized void run() {
-      logger.atFine().log(
-          "onReadyHandler called for URL [%s]. Bytes sent so far: [%d].",
-          request.getUrl(), totalBytesRead.get());
-      boolean saveStreamToResumeWhenClientIsReadyAgain = false;
+    public void run() {
+      synchronized (stateLock) {
+        if (closed.get()) {
+          return;
+        }
+        if (isRunning) {
+          rerunRequested = true;
+          return;
+        }
+        isRunning = true;
+      }
       try {
-        while (bytesPendingToBeSent >= 0) {
-          if (bytesPendingToBeSent == 0) {
-            if (responseObserver.isCancelled()) {
-              logCallCancelledByClient(
-                  null,
-                  networkUsageLogRepository,
-                  request,
-                  reqHeadersMap,
-                  responseCode,
-                  startTimeMs,
-                  totalBytesRead.get());
-              return;
-            }
-            bytesPendingToBeSent = bodyStream.read(buffer);
-          }
-
-          if (bytesPendingToBeSent == -1) {
-            break;
-          }
-
-          if (bytesPendingToBeSent > 0) {
-            if (!responseObserver.isReady()) {
-              saveStreamToResumeWhenClientIsReadyAgain = true;
-              return;
-            }
-            responseObserver.onNext(
-                HttpDownloadResponse.newBuilder()
-                    .setResponseBodyChunk(
-                        ResponseBodyChunk.newBuilder()
-                            .setResponseBytes(ByteString.copyFrom(buffer, 0, bytesPendingToBeSent))
-                            .build())
-                    .build());
-            totalBytesRead.addAndGet(bytesPendingToBeSent);
-            bytesPendingToBeSent = 0;
-
-            if (ipcStreamingThrottleMs > 0 && totalBytesRead.get() % 16_000_000 < BUFFER_LENGTH) {
-              SystemClock.sleep(ipcStreamingThrottleMs);
-            }
-          }
+        backgroundExecutor.execute(this::drainStream);
+      } catch (RuntimeException e) {
+        synchronized (stateLock) {
+          isRunning = false;
         }
+        cancel();
+        safeOnError(
+            responseObserver,
+            io.grpc.Status.INTERNAL
+                .withDescription("Failed to schedule stream drain: " + e.getMessage())
+                .withCause(e)
+                .asRuntimeException());
+      }
+    }
 
-        long duration = SystemClock.elapsedRealtime() - startTimeMs;
-        String doneMsg =
-            String.format(
-                Locale.US,
-                "[onReadyHandler] DOWNLOAD COMPLETE url=%s code=%d bytes=%d duration=%dms",
-                request.getUrl(),
-                responseCode,
-                totalBytesRead.get(),
-                duration);
-        Log.i(LOG_TAG, doneMsg);
-        AstreaCacheBridge.appendLog(LOG_TAG, doneMsg);
-        notifyBridgeEvent(
-            request.getUrl(),
-            reqHeadersMap,
-            responseCode,
-            totalBytesRead.get(),
-            startTimeMs,
-            false,
-            "on_ready_complete",
-            null);
+    private void drainStream() {
+      while (true) {
+        logger.atFine().log(
+            "onReadyHandler called for URL [%s]. Bytes sent so far: [%d].",
+            request.getUrl(), totalBytesRead.get());
+        boolean saveStreamToResumeWhenClientIsReadyAgain = false;
         try {
-          responseObserver.onCompleted();
-        } catch (IllegalStateException ignored) {
-        }
-        backgroundExecutor.execute(
-            () ->
-                insertNetworkUsageLogRow(
-                    networkUsageLogRepository, request, Status.SUCCEEDED, totalBytesRead.get()));
-      } catch (IOException e) {
-        long duration = SystemClock.elapsedRealtime() - startTimeMs;
-        String errMsg =
-            String.format(
-                Locale.US,
-                "[onReadyHandler] IO ERROR url=%s code=%d bytes=%d duration=%dms error=%s",
-                request.getUrl(),
-                responseCode,
-                totalBytesRead.get(),
-                duration,
-                e.getMessage());
-        Log.w(LOG_TAG, errMsg, e);
-        AstreaCacheBridge.appendLog(LOG_TAG, errMsg);
-        notifyBridgeEvent(
-            request.getUrl(),
-            reqHeadersMap,
-            responseCode,
-            totalBytesRead.get(),
-            startTimeMs,
-            false,
-            "on_ready_io_error",
-            e);
-        responseObserver.onError(e);
-        backgroundExecutor.execute(
-            () ->
-                insertNetworkUsageLogRow(
-                    networkUsageLogRepository, request, Status.FAILED, totalBytesRead.get()));
-      } catch (StatusRuntimeException e) {
-        if (responseObserver.isCancelled()) {
-          logCallCancelledByClient(
-              e,
-              networkUsageLogRepository,
-              request,
-              reqHeadersMap,
-              responseCode,
-              startTimeMs,
-              totalBytesRead.get());
-        } else {
+          while (bytesPendingToBeSent >= 0) {
+            if (bytesPendingToBeSent == 0) {
+              if (closed.get() || responseObserver.isCancelled()) {
+                logCallCancelledByClient(
+                    null,
+                    networkUsageLogRepository,
+                    request,
+                    reqHeadersMap,
+                    responseCode,
+                    startTimeMs,
+                    totalBytesRead.get());
+                return;
+              }
+              bytesPendingToBeSent = bodyStream.read(buffer);
+            }
+
+            if (bytesPendingToBeSent == -1) {
+              break;
+            }
+
+            if (bytesPendingToBeSent > 0) {
+              if (closed.get() || responseObserver.isCancelled()) {
+                logCallCancelledByClient(
+                    null,
+                    networkUsageLogRepository,
+                    request,
+                    reqHeadersMap,
+                    responseCode,
+                    startTimeMs,
+                    totalBytesRead.get());
+                return;
+              }
+              if (!responseObserver.isReady()) {
+                saveStreamToResumeWhenClientIsReadyAgain = true;
+                break;
+              }
+              responseObserver.onNext(
+                  HttpDownloadResponse.newBuilder()
+                      .setResponseBodyChunk(
+                          ResponseBodyChunk.newBuilder()
+                              .setResponseBytes(ByteString.copyFrom(buffer, 0, bytesPendingToBeSent))
+                              .build())
+                      .build());
+              long totalSent = totalBytesRead.addAndGet(bytesPendingToBeSent);
+              bytesPendingToBeSent = 0;
+
+              if (ipcStreamingThrottleMs > 0 && totalSent >= nextThrottleAtBytes) {
+                nextThrottleAtBytes = totalSent + THROTTLE_INTERVAL_BYTES;
+                SystemClock.sleep(ipcStreamingThrottleMs);
+              }
+            }
+          }
+
+          if (saveStreamToResumeWhenClientIsReadyAgain) {
+            synchronized (stateLock) {
+              if (rerunRequested && !closed.get()) {
+                rerunRequested = false;
+                continue;
+              }
+              isRunning = false;
+              return;
+            }
+          }
+
+          long duration = SystemClock.elapsedRealtime() - startTimeMs;
+          String doneMsg =
+              String.format(
+                  Locale.US,
+                  "[onReadyHandler] DOWNLOAD COMPLETE url=%s code=%d bytes=%d duration=%dms",
+                  request.getUrl(),
+                  responseCode,
+                  totalBytesRead.get(),
+                  duration);
+          Log.i(LOG_TAG, doneMsg);
+          AstreaCacheBridge.appendLog(LOG_TAG, doneMsg);
           notifyBridgeEvent(
               request.getUrl(),
               reqHeadersMap,
@@ -1025,21 +1448,83 @@ public class HttpGrpcBindableService extends HttpServiceGrpc.HttpServiceImplBase
               totalBytesRead.get(),
               startTimeMs,
               false,
-              "on_ready_status_error",
+              "on_ready_complete",
+              null);
+          safeOnCompleted(responseObserver);
+          insertNetworkUsageLogRow(
+              networkUsageLogRepository, request, Status.SUCCEEDED, totalBytesRead.get());
+          return;
+        } catch (IOException e) {
+          if (closed.get() || responseObserver.isCancelled()) {
+            logCallCancelledByClient(
+                e,
+                networkUsageLogRepository,
+                request,
+                reqHeadersMap,
+                responseCode,
+                startTimeMs,
+                totalBytesRead.get());
+            return;
+          }
+          long duration = SystemClock.elapsedRealtime() - startTimeMs;
+          String errMsg =
+              String.format(
+                  Locale.US,
+                  "[onReadyHandler] IO ERROR url=%s code=%d bytes=%d duration=%dms error=%s",
+                  request.getUrl(),
+                  responseCode,
+                  totalBytesRead.get(),
+                  duration,
+                  e.getMessage());
+          Log.w(LOG_TAG, errMsg, e);
+          AstreaCacheBridge.appendLog(LOG_TAG, errMsg);
+          notifyBridgeEvent(
+              request.getUrl(),
+              reqHeadersMap,
+              responseCode,
+              totalBytesRead.get(),
+              startTimeMs,
+              false,
+              "on_ready_io_error",
               e);
-          responseObserver.onError(e);
-          backgroundExecutor.execute(
-              () ->
-                  insertNetworkUsageLogRow(
-                      networkUsageLogRepository, request, Status.FAILED, totalBytesRead.get()));
-        }
-      } finally {
-        if (!saveStreamToResumeWhenClientIsReadyAgain) {
-          try {
-            bodyStream.close();
-          } catch (IOException e) {
-            logger.atWarning().withCause(e).log(
-                "Encountered an error while closing the download stream");
+          safeOnError(responseObserver, e);
+          insertNetworkUsageLogRow(
+              networkUsageLogRepository, request, Status.FAILED, totalBytesRead.get());
+          return;
+        } catch (StatusRuntimeException e) {
+          if (closed.get() || responseObserver.isCancelled()) {
+            logCallCancelledByClient(
+                e,
+                networkUsageLogRepository,
+                request,
+                reqHeadersMap,
+                responseCode,
+                startTimeMs,
+                totalBytesRead.get());
+          } else {
+            notifyBridgeEvent(
+                request.getUrl(),
+                reqHeadersMap,
+                responseCode,
+                totalBytesRead.get(),
+                startTimeMs,
+                false,
+                "on_ready_status_error",
+                e);
+            safeOnError(responseObserver, e);
+            insertNetworkUsageLogRow(
+                networkUsageLogRepository, request, Status.FAILED, totalBytesRead.get());
+          }
+          return;
+        } finally {
+          if (!saveStreamToResumeWhenClientIsReadyAgain) {
+            closed.set(true);
+            synchronized (stateLock) {
+              isRunning = false;
+              rerunRequested = false;
+            }
+            closeQuietly(bodyStream);
+            closeQuietly(response);
           }
         }
       }

@@ -21,8 +21,6 @@ import com.kieronquinn.app.ambientmusicmod.ui.screens.updates.UpdatesViewModel.U
 import com.kieronquinn.app.ambientmusicmod.ui.views.LifecycleAwareRecyclerView
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.formatDateTime
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.isDarkMode
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.onClicked
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.whenResumed
 import com.kieronquinn.monetcompat.extensions.views.applyMonet
 import com.kieronquinn.monetcompat.extensions.views.overrideRippleColor
 import java.util.Locale
@@ -112,6 +110,29 @@ class UpdatesAdapter(
         updatesShardsManifestUrl.text = manifestInfoText
         updatesShardsManifestUrl.isVisible = true
 
+        val bindVersionAndDate = {
+            if (remote != null && remote.versionCode > shardsState.local.versionCode) {
+                updatesShardsVersion.text = root.context.getString(
+                    R.string.updates_version_update,
+                    remote.versionCode.toString(), shardsState.local.versionCode.toString()
+                )
+                updatesShardsDate.text = root.context.getString(
+                    R.string.updates_shards_date_update,
+                    root.context.formatDateTime(remote.date),
+                    root.context.formatDateTime(shardsState.local.date)
+                )
+            } else {
+                updatesShardsVersion.text = root.context.getString(
+                    R.string.updates_version, shardsState.local.versionCode.toString()
+                )
+                updatesShardsDate.text = root.context.getString(
+                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
+                )
+            }
+        }
+        val hasNewerRemote = shardsState.updateAvailable && remote != null &&
+            remote.versionCode > shardsState.local.versionCode
+
         when {
             cacheDl is DatabaseDownloadState.Preparing -> {
                 updatesShardsTrackDataContainer.isVisible = false
@@ -122,15 +143,13 @@ class UpdatesAdapter(
                 updatesShardsViewTracks.isVisible = false
                 updatesShardsDownloadDetails.isVisible = true
                 updatesShardsDownloadDetails.text = "Fetching manifest & preparing pack list..."
+                if (!updatesShardsTrackDataLoading.isIndeterminate) {
+                    updatesShardsTrackDataLoading.isVisible = false
+                    updatesShardsTrackDataLoading.isIndeterminate = true
+                }
                 updatesShardsTrackDataLoading.isVisible = true
-                updatesShardsTrackDataLoading.isIndeterminate = true
                 updatesShardsStatus.setText(R.string.updates_shards_status_updating)
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
             cacheDl is DatabaseDownloadState.Downloading -> {
                 val pct = if (cacheDl.bytesTotal > 0) {
@@ -173,20 +192,18 @@ class UpdatesAdapter(
                         cacheDl.currentPackName
                     )
                 }
-                updatesShardsTrackDataLoading.isVisible = true
-                updatesShardsTrackDataLoading.isIndeterminate = false
+                if (updatesShardsTrackDataLoading.isIndeterminate) {
+                    updatesShardsTrackDataLoading.isVisible = false
+                    updatesShardsTrackDataLoading.isIndeterminate = false
+                }
                 updatesShardsTrackDataLoading.progress = pct
+                updatesShardsTrackDataLoading.isVisible = true
                 updatesShardsStatus.text = if (cacheDl.isStuck) {
                     "Download Stuck (${cacheDl.stuckReason})"
                 } else {
                     root.context.getString(R.string.updates_shards_status_updating)
                 }
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
             cacheDl is DatabaseDownloadState.Failed -> {
                 updatesShardsTrackDataContainer.isVisible = shouldShowTracks
@@ -200,12 +217,7 @@ class UpdatesAdapter(
                 updatesShardsDownloadDetails.text = "Download Error: ${cacheDl.errorSummary}\n${cacheDl.detailedReason}\nProgress saved (${cacheDl.packsDone}/${cacheDl.packsTotal} packs). Tap Retry Now to resume."
                 updatesShardsTrackDataLoading.isVisible = false
                 updatesShardsStatus.text = "Download Failed (${cacheDl.errorSummary})"
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
             cacheDl is DatabaseDownloadState.PausedOrBlocked -> {
                 updatesShardsTrackDataContainer.isVisible = shouldShowTracks
@@ -219,12 +231,7 @@ class UpdatesAdapter(
                 updatesShardsDownloadDetails.text = "Blocked: ${cacheDl.reason}"
                 updatesShardsTrackDataLoading.isVisible = false
                 updatesShardsStatus.text = cacheDl.reason
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
             shardsState.downloadState == ShardsRepository.ShardDownloadState.DOWNLOADING -> {
                 updatesShardsTrackDataContainer.isVisible = false
@@ -240,15 +247,13 @@ class UpdatesAdapter(
                 } else {
                     "Now Playing has pending Superpacks downloads. Tap 'Force Run Download' or 'Retry Now' to download with AMM's resumable downloader."
                 }
+                if (!updatesShardsTrackDataLoading.isIndeterminate) {
+                    updatesShardsTrackDataLoading.isVisible = false
+                    updatesShardsTrackDataLoading.isIndeterminate = true
+                }
                 updatesShardsTrackDataLoading.isVisible = true
-                updatesShardsTrackDataLoading.isIndeterminate = true
                 updatesShardsStatus.setText(R.string.updates_shards_status_updating)
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
             shardsState.downloadState == ShardsRepository.ShardDownloadState.WAITING_FOR_NETWORK -> {
                 updatesShardsTrackDataContainer.isVisible = false
@@ -262,12 +267,7 @@ class UpdatesAdapter(
                 updatesShardsDownloadDetails.text = "Waiting for network (check Wi-Fi only setting or use Force Run Download)."
                 updatesShardsTrackDataLoading.isVisible = false
                 updatesShardsStatus.setText(R.string.updates_shards_status_waiting_for_wifi)
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
             shardsState.downloadState == ShardsRepository.ShardDownloadState.WAITING_FOR_CHARGING -> {
                 updatesShardsTrackDataContainer.isVisible = false
@@ -281,27 +281,12 @@ class UpdatesAdapter(
                 updatesShardsDownloadDetails.text = "Waiting for charger (check Require Charging setting or use Force Run Download)."
                 updatesShardsTrackDataLoading.isVisible = false
                 updatesShardsStatus.setText(R.string.updates_shards_status_waiting_for_charging)
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
             }
-            shardsState.updateAvailable && remote != null -> {
+            hasNewerRemote -> {
                 updatesShardsTrackDataContainer.isVisible = shouldShowTracks
                 updatesShardsStatus.setText(R.string.updates_status_update_available)
-                val version = root.context.getString(
-                    R.string.updates_version_update,
-                    remote.versionCode.toString(), shardsState.local.versionCode.toString()
-                )
-                updatesShardsVersion.text = version
-                val date = root.context.getString(
-                    R.string.updates_shards_date_update,
-                    root.context.formatDateTime(remote.date),
-                    root.context.formatDateTime(shardsState.local.date)
-                )
-                updatesShardsDate.text = date
+                bindVersionAndDate()
                 updatesShardsUpdate.isVisible = true
                 updatesShardsUpdate.setText(R.string.updates_update)
                 updatesShardsViewSpace.isVisible = true
@@ -314,12 +299,7 @@ class UpdatesAdapter(
             else -> {
                 updatesShardsTrackDataContainer.isVisible = shouldShowTracks
                 updatesShardsStatus.setText(R.string.updates_status_up_to_date)
-                updatesShardsVersion.text = root.context.getString(
-                    R.string.updates_version, shardsState.local.versionCode.toString()
-                )
-                updatesShardsDate.text = root.context.getString(
-                    R.string.updates_shards_date, root.context.formatDateTime(shardsState.local.date)
-                )
+                bindVersionAndDate()
                 updatesShardsUpdate.isVisible = false
                 updatesShardsViewSpace.isVisible = false
                 updatesShardsCountry.isVisible = true
@@ -411,8 +391,10 @@ class UpdatesAdapter(
         updatesAmmUpdate.setTextColor(accent)
         updatesAmmUpdate.overrideRippleColor(accent)
         updatesAmmIcon.imageTintList = ColorStateList.valueOf(accent)
-        whenResumed {
-            updatesAmmUpdate.onClicked().collect { amm.onUpdateClicked(amm.updateState) }
+        updatesAmmUpdate.setOnClickListener {
+            if (amm.updateState is UpdateState.UpdateAvailable || amm.updateState is UpdateState.NotInstalled) {
+                amm.onUpdateClicked(amm.updateState)
+            }
         }
     }
 
@@ -461,8 +443,10 @@ class UpdatesAdapter(
         updatesPamUpdate.setTextColor(accent)
         updatesPamUpdate.overrideRippleColor(accent)
         updatesPamIcon.imageTintList = ColorStateList.valueOf(accent)
-        whenResumed {
-            updatesPamUpdate.onClicked().collect { amm.onUpdateClicked(amm.updateState) }
+        updatesPamUpdate.setOnClickListener {
+            if (amm.updateState is UpdateState.UpdateAvailable || amm.updateState is UpdateState.NotInstalled) {
+                amm.onUpdateClicked(amm.updateState)
+            }
         }
     }
 
@@ -484,10 +468,8 @@ class UpdatesAdapter(
             with(chip.key){
                 chipBackgroundColor = chipBackground
                 typeface = googleSansTextMedium
-                whenResumed {
-                    onClicked().collect {
-                        chip.value()
-                    }
+                setOnClickListener {
+                    chip.value()
                 }
             }
         }

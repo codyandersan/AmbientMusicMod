@@ -102,9 +102,16 @@ class AmbientMusicModForegroundService: LifecycleService() {
         fun start(context: Context, restart: Boolean = false) {
             val intent = Intent(context, AmbientMusicModForegroundService::class.java)
             if (restart) {
-                context.stopService(intent)
+                try {
+                    context.stopService(intent)
+                } catch (_: Exception) {
+                }
             }
-            context.startService(intent)
+            try {
+                androidx.core.content.ContextCompat.startForegroundService(context, intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to start AmbientMusicModForegroundService", e)
+            }
         }
 
         fun sendManualRecognition(state: RecognitionState.Recognised){
@@ -124,180 +131,214 @@ class AmbientMusicModForegroundService: LifecycleService() {
         }
     }
 
-    private val loggingEnabled = deviceConfig.enableLogging.asFlow()
-        .stateIn(lifecycleScope, SharingStarted.Eagerly, deviceConfig.enableLogging.getSync())
+    private val loggingEnabled by lazy {
+        deviceConfig.enableLogging.asFlow()
+            .stateIn(lifecycleScope, SharingStarted.Lazily, false)
+    }
 
-    private val delayTime = combine(
-        settings.recognitionPeriod.asFlow(),
-        settings.recognitionBuffer.asFlow()
-    ) { time, buffer ->
-        time.period + buffer.time
-    }.stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val delayTime by lazy {
+        combine(
+            settings.recognitionPeriod.asFlow(),
+            settings.recognitionBuffer.asFlow()
+        ) { time, buffer ->
+            time.period + buffer.time
+        }.stateIn(lifecycleScope, SharingStarted.Lazily, null)
+    }
 
-    private val remoteSettingsState = remoteSettings.getRemoteSettings(lifecycleScope)
-        .filterNotNull()
+    private val remoteSettingsStateRaw by lazy {
+        remoteSettings.getRemoteSettings(lifecycleScope)
+    }
 
-    private val isBedtime = bedtime.isBedtime().onEach {
-        log("Bedtime: $it")
-    }.stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val remoteSettingsState by lazy {
+        remoteSettingsStateRaw.filterNotNull()
+    }
 
-    private val enabled = combine(
-        remoteSettingsState,
-        batterySaverEnabled(),
-        isBedtime.filterNotNull(),
-        settings.hasSeenSetup.asFlow(), //Only start after setup
-    ) { remote, batterySaver, bedtime, hasSeenSetup ->
-        remote is SettingsState.Available && remote.mainEnabled && !batterySaver && !bedtime && hasSeenSetup
-    }.distinctUntilChanged()
+    private val isBedtime by lazy {
+        bedtime.isBedtime().onEach {
+            log("Bedtime: $it")
+        }.stateIn(lifecycleScope, SharingStarted.Lazily, null)
+    }
+
+    private val enabled by lazy {
+        combine(
+            remoteSettingsState,
+            batterySaverEnabled(),
+            isBedtime.filterNotNull(),
+            settings.hasSeenSetup.asFlow(), //Only start after setup
+        ) { remote, batterySaver, bedtime, hasSeenSetup ->
+            remote is SettingsState.Available && remote.mainEnabled && !batterySaver && !bedtime && hasSeenSetup
+        }.distinctUntilChanged()
+    }
 
     private val recognitionState = MutableSharedFlow<RecognitionState?>()
 
-    private val ownerInfoState = combine(
-        settings.lockscreenOwnerInfo.asFlow(),
-        settings.lockscreenOwnerInfoFallback.asFlow(),
-        settings.lockscreenOwnerInfoShowNote.asFlow(),
-        recognitionState.autoClearAfterBy {
-            if(it is RecognitionState.Recognised) it.metadata.getDelayTime() else null
+    private val ownerInfoState by lazy {
+        combine(
+            settings.lockscreenOwnerInfo.asFlow(),
+            settings.lockscreenOwnerInfoFallback.asFlow(),
+            settings.lockscreenOverlayStyle.asFlow(), // keep reactive deps lightweight
+            recognitionState.autoClearAfterBy {
+                if (it is RecognitionState.Recognised) it.metadata.getDelayTime() else null
+            }
+        ) { enabled, fallback, _, state ->
+            if (!enabled) return@combine null
+            if (state !is RecognitionState.Recognised) return@combine fallback
+            val textPaint = TextPaint()
+            val width = resources.getDimension(R.dimen.overlay_text_max_width_half)
+            val concatTitle = state.recognitionResult.trackName.ellipsizeToSize(textPaint, width)
+            val concatArtist = state.recognitionResult.artist.ellipsizeToSize(textPaint, width)
+            val text = resources.getString(R.string.lockscreen_overlay_song, concatTitle, concatArtist)
+            if (settings.lockscreenOwnerInfoShowNote.get()) {
+                resources.getString(R.string.lockscreen_owner_info_note, text)
+            } else text
         }
-    ) { enabled, fallback, showNote, state ->
-        if(!enabled) return@combine null
-        if(state !is RecognitionState.Recognised) return@combine fallback
-        val textPaint = TextPaint()
-        val width = resources.getDimension(R.dimen.overlay_text_max_width_half)
-        val concatTitle = state.recognitionResult.trackName.ellipsizeToSize(textPaint, width)
-        val concatArtist = state.recognitionResult.artist.ellipsizeToSize(textPaint, width)
-        val text = resources.getString(R.string.lockscreen_overlay_song, concatTitle, concatArtist)
-        if(showNote){
-            resources.getString(R.string.lockscreen_owner_info_note, text)
-        }else text
     }
 
-    private val onDemandLockscreenEnabled = combine(
-        remoteSettingsState,
-        settings.onDemandLockscreenEnabled.asFlow()
-    ) { remote, onDemandEnabled ->
-        if(remote !is SettingsState.Available || !remote.onDemandEnabled || !remote.onDemandCapable)
-            return@combine false
-        onDemandEnabled
+    private val onDemandLockscreenEnabled by lazy {
+        combine(
+            remoteSettingsState,
+            settings.onDemandLockscreenEnabled.asFlow()
+        ) { remote, onDemandEnabled ->
+            if (remote !is SettingsState.Available || !remote.onDemandEnabled || !remote.onDemandCapable)
+                return@combine false
+            onDemandEnabled
+        }
     }
 
     /**
      *  Triggered when GSA updates and On Demand is enabled, but no longer supported.
      *  Drops initial emission to only report changes.
      */
-    private val onDemandWarningNotification = remoteSettings.getRemoteSettings(lifecycleScope)
-        .mapNotNull {
-            if(it !is SettingsState.Available) return@mapNotNull null
-            it.onDemandEnabled && it.bannerMessage is BannerMessage.GoogleAppInvalid
-        }.drop(1)
-
-    private val retryActionClicked = broadcastReceiverAsFlow(ACTION_RECOGNITION_RETRY).map {
-        it.verifySecurity()
+    private val onDemandWarningNotification by lazy {
+        remoteSettingsStateRaw
+            .mapNotNull {
+                if (it !is SettingsState.Available) return@mapNotNull null
+                it.onDemandEnabled && it.bannerMessage is BannerMessage.GoogleAppInvalid
+            }.drop(1)
     }
 
-    private val screenOnTrigger = combine(
-        broadcastReceiverAsFlow(Intent.ACTION_SCREEN_ON),
-        settings.triggerWhenScreenOn.asFlow(),
-        enabled
-    ) { _, enabled, mainEnabled ->
-        if(mainEnabled && enabled) Unit else null
-    }.filterNotNull()
+    private val retryActionClicked by lazy {
+        broadcastReceiverAsFlow(ACTION_RECOGNITION_RETRY, exported = false).mapNotNull {
+            try {
+                it.verifySecurity()
+                Unit
+            } catch (_: SecurityException) {
+                null
+            }
+        }
+    }
 
-    private val overlayState = combine(
-        recognitionState,
-        accessibility.enabled,
-        settings.lockscreenOverlayStyle.asFlow(),
-        settings.lockscreenOverlayYPos.asFlow(),
-        onDemandLockscreenEnabled
-    ) { state, overlayEnabled, style, yPos, onDemandEnabled ->
-        overlayTimeoutJob?.cancel()
-        if(!overlayEnabled) return@combine OverlayState.Hidden
-        val clearTo = if(onDemandEnabled){
-            OverlayState.IconOnly(
-                style,
-                yPos,
-                R.drawable.ic_nowplaying_ondemand,
-                ::onOverlayOnDemandClicked
-            )
-        }else OverlayState.Hidden
-        when(state){
-            is RecognitionState.Recording -> {
-                if(state.source == RecognitionSource.ON_DEMAND) {
-                    OverlayState.Shown(
-                        style,
-                        yPos,
-                        R.drawable.ic_nowplaying_ondemand,
-                        getString(R.string.lockscreen_overlay_ondemand_searching),
-                        null,
-                        System.currentTimeMillis() + ON_DEMAND_SEARCH_TIMEOUT
-                    ){}
-                }else null //Don't clear during recordings for screen on's sake
-            }
-            is RecognitionState.Recognising -> {
-                if(state.source == RecognitionSource.ON_DEMAND) {
-                    OverlayState.Shown(
-                        style,
-                        yPos,
-                        R.drawable.ic_nowplaying_ondemand,
-                        getString(R.string.lockscreen_overlay_ondemand_searching),
-                        null,
-                        System.currentTimeMillis() + ON_DEMAND_SEARCH_TIMEOUT
-                    ){}
-                }else null //Don't clear during recognising for screen on's sake
-            }
-            is RecognitionState.Recognised -> {
-                val recognitionTime = state.metadata?.recognitionTime ?: System.currentTimeMillis()
-                val endTime = state.metadata.getDelayTime() + recognitionTime
-                OverlayState.Shown(
+    private val screenOnTrigger by lazy {
+        combine(
+            broadcastReceiverAsFlow(Intent.ACTION_SCREEN_ON),
+            settings.triggerWhenScreenOn.asFlow(),
+            enabled
+        ) { _, enabled, mainEnabled ->
+            if (mainEnabled && enabled) Unit else null
+        }.filterNotNull()
+    }
+
+    private val overlayState by lazy {
+        combine(
+            recognitionState,
+            accessibility.enabled,
+            settings.lockscreenOverlayStyle.asFlow(),
+            settings.lockscreenOverlayYPos.asFlow(),
+            onDemandLockscreenEnabled
+        ) { state, overlayEnabled, style, yPos, onDemandEnabled ->
+            overlayTimeoutJob?.cancel()
+            if (!overlayEnabled) return@combine OverlayState.Hidden
+            val clearTo = if (onDemandEnabled) {
+                OverlayState.IconOnly(
                     style,
                     yPos,
-                    style.icon,
-                    state.recognitionResult.trackName,
-                    state.recognitionResult.artist,
-                    endTime
-                ) { onOverlayTrackClicked(state) }
-            }
-            is RecognitionState.Failed -> {
-                if(state.recognitionFailure.source == RecognitionSource.ON_DEMAND){
+                    R.drawable.ic_nowplaying_ondemand,
+                    ::onOverlayOnDemandClicked
+                )
+            } else OverlayState.Hidden
+            when (state) {
+                is RecognitionState.Recording -> {
+                    if (state.source == RecognitionSource.ON_DEMAND) {
+                        OverlayState.Shown(
+                            style,
+                            yPos,
+                            R.drawable.ic_nowplaying_ondemand,
+                            getString(R.string.lockscreen_overlay_ondemand_searching),
+                            null,
+                            System.currentTimeMillis() + ON_DEMAND_SEARCH_TIMEOUT
+                        ) {}
+                    } else null //Don't clear during recordings for screen on's sake
+                }
+                is RecognitionState.Recognising -> {
+                    if (state.source == RecognitionSource.ON_DEMAND) {
+                        OverlayState.Shown(
+                            style,
+                            yPos,
+                            R.drawable.ic_nowplaying_ondemand,
+                            getString(R.string.lockscreen_overlay_ondemand_searching),
+                            null,
+                            System.currentTimeMillis() + ON_DEMAND_SEARCH_TIMEOUT
+                        ) {}
+                    } else null //Don't clear during recognising for screen on's sake
+                }
+                is RecognitionState.Recognised -> {
+                    val recognitionTime = state.metadata?.recognitionTime ?: System.currentTimeMillis()
+                    val endTime = state.metadata.getDelayTime() + recognitionTime
                     OverlayState.Shown(
                         style,
                         yPos,
-                        R.drawable.audioanim_no_music,
-                        getString(R.string.lockscreen_overlay_ondemand_no_result),
-                        null,
-                        System.currentTimeMillis() + ON_DEMAND_FAILED_TIMEOUT,
-                        ::onOverlayOnDemandClicked
-                    )
-                }else clearTo
+                        style.icon,
+                        state.recognitionResult.trackName,
+                        state.recognitionResult.artist,
+                        endTime
+                    ) { onOverlayTrackClicked(state) }
+                }
+                is RecognitionState.Failed -> {
+                    if (state.recognitionFailure.source == RecognitionSource.ON_DEMAND) {
+                        OverlayState.Shown(
+                            style,
+                            yPos,
+                            R.drawable.audioanim_no_music,
+                            getString(R.string.lockscreen_overlay_ondemand_no_result),
+                            null,
+                            System.currentTimeMillis() + ON_DEMAND_FAILED_TIMEOUT,
+                            ::onOverlayOnDemandClicked
+                        )
+                    } else clearTo
+                }
+                null -> null //Don't clear on null for screen on's sake
+                else -> clearTo
+            }.also {
+                if (it is OverlayState.Shown) {
+                    setupTimeout(it.endTime, clearTo)
+                }
             }
-            null -> null //Don't clear on null for screen on's sake
-            else -> clearTo
-        }.also {
-            if(it is OverlayState.Shown) {
-                setupTimeout(it.endTime, clearTo)
-            }
-        }
-    }.filterNotNull().distinctUntilChanged { old, new -> old.stateEquals(new) }
-
-    private val recognitionDelay = recognitionState.mapLatest {
-        if(it == null){
-            //Start immediate recognition when required (eg. on start), but skip if auto is disabled
-            return@mapLatest calculateNextRecognitionTime(null, 0).also {
-                log("Skipping check, using time $it")
-            }
-        }
-        when(it){
-            is RecognitionState.Recognised -> { calculateNextRecognitionTime(it.metadata) }
-            is RecognitionState.Error -> { calculateNextRecognitionTime(null) }
-            is RecognitionState.Failed -> { calculateNextRecognitionTime(null) }
-            else -> null
-        }
-    }.filterNotNull().onEach {
-        log("Recognition delay: $it, next trigger time ${LocalDateTime.now().plusNanos(Duration.ofMillis(it).toNanos())}")
+        }.filterNotNull().distinctUntilChanged { old, new -> old.stateEquals(new) }
     }
 
-    private val bufferTime = settings.recognitionBuffer.asFlow()
-        .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val recognitionDelay by lazy {
+        recognitionState.mapLatest {
+            if (it == null) {
+                //Start immediate recognition when required (eg. on start), but skip if auto is disabled
+                return@mapLatest calculateNextRecognitionTime(null, 0).also {
+                    log("Skipping check, using time $it")
+                }
+            }
+            when (it) {
+                is RecognitionState.Recognised -> { calculateNextRecognitionTime(it.metadata) }
+                is RecognitionState.Error -> { calculateNextRecognitionTime(null) }
+                is RecognitionState.Failed -> { calculateNextRecognitionTime(null) }
+                else -> null
+            }
+        }.filterNotNull().onEach {
+            log("Recognition delay: $it, next trigger time ${LocalDateTime.now().plusNanos(Duration.ofMillis(it).toNanos())}")
+        }
+    }
+
+    private val bufferTime by lazy {
+        settings.recognitionBuffer.asFlow()
+            .stateIn(lifecycleScope, SharingStarted.Lazily, null)
+    }
 
     private val minuteTicker by lazy {
         AlarmTimeout(alarmManager, alarmListener, ALARM_ID, handler)
@@ -321,9 +362,9 @@ class AmbientMusicModForegroundService: LifecycleService() {
         override fun handleMessage(msg: Message) {
             super.handleMessage(msg)
             whenCreated {
-                when(MessageType.values().firstOrNull { it.ordinal == msg.what }) {
+                when (MessageType.values().firstOrNull { it.ordinal == msg.what }) {
                     MessageType.RECOGNITION -> {
-                        val state = msg.obj as RecognitionState.Recognised
+                        val state = msg.obj as? RecognitionState.Recognised ?: return@whenCreated
                         recognitionState.emit(state)
                     }
                     MessageType.TRIGGER_IMMEDIATE -> {
@@ -341,7 +382,10 @@ class AmbientMusicModForegroundService: LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         MESSAGE_HANDLER = messageHandler
-        startForeground(NotificationId.FOREGROUND_SERVICE, showNotification())
+        if (!startForeground(NotificationId.FOREGROUND_SERVICE, showNotification())) {
+            stopSelf()
+            return
+        }
         setupRecogniser()
         setupOverlay()
         setupScreenOn()
@@ -359,8 +403,32 @@ class AmbientMusicModForegroundService: LifecycleService() {
         }
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        super.onTimeout(startId)
+        stopSelf(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        super.onTimeout(startId, fgsType)
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         MESSAGE_HANDLER = null
+        try {
+            minuteTicker.cancel()
+        } catch (_: Exception) {
+        }
+        try {
+            alarmManager.cancel(alarmListener)
+        } catch (_: Exception) {
+        }
+        messageHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
@@ -380,7 +448,7 @@ class AmbientMusicModForegroundService: LifecycleService() {
             putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             putExtra(Settings.EXTRA_CHANNEL_ID, NotificationChannel.FOREGROUND_SERVICE.id)
         }
-        val notification = createNotification(NotificationChannel.FOREGROUND_SERVICE) {
+        return createNotification(NotificationChannel.FOREGROUND_SERVICE) {
             it.setContentTitle(getString(R.string.notification_service_foreground_title))
             it.setContentText(getString(R.string.notification_service_foreground_subtitle))
             it.setSmallIcon(R.drawable.ic_notification)
@@ -395,8 +463,6 @@ class AmbientMusicModForegroundService: LifecycleService() {
             )
             it.setTicker(getString(R.string.notification_service_foreground_title))
         }
-        notificationManager.notify(NotificationId.FOREGROUND_SERVICE.ordinal, notification)
-        return notification
     }
 
     private fun setupTimeout(timeoutAt: Long, clearTo: OverlayState) {

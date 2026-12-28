@@ -30,12 +30,12 @@ class SetupCompleteViewModelImpl(
             remoteSettingsRepository.commitChanges(SettingsStateChange(mainEnabled = true))
             // Start resumable database download in AMM foreground service
             shardsCacheRepository.startForegroundDownload(force = false)
-            // Give it time to apply before we restart the app
+            // Give it time to apply before restarting Now Playing
             delay(250L)
             // Restart Now Playing
             shizukuServiceRepository.runWithService { it.forceStopNowPlaying() }
-            // And restart Ambient Music Mod
-            rootNavigation.phoenix()
+            // Finish setup without killing the process while the download service runs
+            rootNavigation.finish()
         }
     }
 

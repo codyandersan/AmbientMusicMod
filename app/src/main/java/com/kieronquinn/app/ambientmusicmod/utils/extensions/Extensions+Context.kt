@@ -7,8 +7,11 @@ import android.app.IApplicationThread
 import android.app.IServiceConnection
 import android.content.*
 import android.content.Context.RECEIVER_EXPORTED
+import android.content.Context.RECEIVER_NOT_EXPORTED
 import android.content.pm.LauncherApps
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
@@ -26,7 +29,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import java.time.LocalDateTime
 
 @SuppressLint("StaticFieldLeak")
@@ -66,7 +71,7 @@ fun ContextWrapper.setBase(context: Context) {
 }
 
 private const val EXTRA_FRAGMENT_ARG_KEY = ":settings:fragment_args_key"
-private const val EXTRA_SHOW_FRAGMENT_ARGUMENTS = ":settings:show_fragment_args"
+private const val EXTRA_SHOW_FRAGMENT_ARGUMENTS = ":settings:show_fragment_arguments"
 
 fun Context.getAccessibilityIntent(accessibilityService: Class<out AccessibilityService>): Intent {
     return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
@@ -80,25 +85,33 @@ fun Context.getAccessibilityIntent(accessibilityService: Class<out Accessibility
     }
 }
 
-fun Context.broadcastReceiverAsFlow(vararg actions: String) = callbackFlow {
+fun Context.broadcastReceiverAsFlow(vararg actions: String, exported: Boolean = true) = callbackFlow {
     val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             trySend(intent)
         }
     }
     actions.forEach {
-        registerReceiverCompat(receiver, IntentFilter(it))
+        registerReceiverCompat(receiver, IntentFilter(it), exported = exported)
     }
     awaitClose {
-        unregisterReceiver(receiver)
+        try {
+            unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+        }
     }
 }
 
 @SuppressLint("UnspecifiedRegisterReceiverFlag")
-fun Context.registerReceiverCompat(receiver: BroadcastReceiver, intentFilter: IntentFilter) {
+fun Context.registerReceiverCompat(
+    receiver: BroadcastReceiver,
+    intentFilter: IntentFilter,
+    exported: Boolean = true
+) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        registerReceiver(receiver, intentFilter, RECEIVER_EXPORTED)
-    }else{
+        val flag = if (exported) RECEIVER_EXPORTED else RECEIVER_NOT_EXPORTED
+        registerReceiver(receiver, intentFilter, flag)
+    } else {
         registerReceiver(receiver, intentFilter)
     }
 }
@@ -111,19 +124,27 @@ fun Context.batterySaverEnabled() = callbackFlow<Boolean> {
         }
     }
     trySend(powerManager.isPowerSaveMode)
-    registerReceiver(receiver, IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED))
+    registerReceiverCompat(receiver, IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED), exported = true)
     awaitClose {
-        unregisterReceiver(receiver)
+        try {
+            unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+        }
     }
 }
 
 fun Context.getString(packageName: String, name: String, inPackage: Boolean = false): String? {
-    val resources = if(inPackage){
-        createPackageContext(packageName, Context.CONTEXT_IGNORE_SECURITY).resources
-    }else resources
-    val identifier = resources.getIdentifier(name, "string", packageName)
-    if(identifier == 0) return null
-    return resources.getString(identifier)
+    return try {
+        val res = if (inPackage) {
+            createPackageContext(packageName, Context.CONTEXT_IGNORE_SECURITY).resources
+        } else resources
+        val identifier = res.getIdentifier(name, "string", packageName)
+        if (identifier == 0) null else res.getString(identifier)
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    } catch (_: Resources.NotFoundException) {
+        null
+    }
 }
 
 fun Context.getServiceDispatcher(
@@ -137,14 +158,14 @@ fun Context.getServiceDispatcher(
             ServiceConnection::class.java,
             Handler::class.java,
             Long::class.java
-        ).invoke(context, serviceConnection, mainThreadHandler, flags.toLong())
+        ).invoke(this, serviceConnection, mainThreadHandler, flags.toLong())
     }else{
         Context::class.java.getMethod(
             "getServiceDispatcher",
             ServiceConnection::class.java,
             Handler::class.java,
             Integer.TYPE
-        ).invoke(context, serviceConnection, mainThreadHandler, flags)
+        ).invoke(this, serviceConnection, mainThreadHandler, flags)
     } as IServiceConnection
 }
 
@@ -168,15 +189,21 @@ fun <T> Context.contentResolverAsTFlow(uri: Uri, block: () -> T): Flow<T> = call
     val observer = object: ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
             super.onChange(selfChange)
-            trySend(block())
+            // Only signal on main thread; run the IPC query off-thread below.
+            trySend(Unit)
         }
     }
-    trySend(block())
+    trySend(Unit)
     contentResolver.safeRegisterContentObserver(uri, true, observer)
     awaitClose {
-        contentResolver.unregisterContentObserver(observer)
+        try {
+            contentResolver.unregisterContentObserver(observer)
+        } catch (_: Exception) {
+        }
     }
-}
+}.conflate().map {
+    block()
+}.flowOn(Dispatchers.IO)
 
 fun Context.contentReceiverAsFlow(uri: Uri) = contentResolverAsTFlow(uri) {}
 
@@ -225,22 +252,51 @@ fun Context.getNetworkCapabilities() = callbackFlow {
             sendCapabilities()
         }
     }
-    connectivityManager.registerDefaultNetworkCallback(listener)
+    val registered = try {
+        connectivityManager.registerDefaultNetworkCallback(listener)
+        true
+    } catch (_: Exception) {
+        false
+    }
     sendCapabilities()
     awaitClose {
-        connectivityManager.unregisterNetworkCallback(listener)
+        if (registered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(listener)
+            } catch (_: Exception) {
+            }
+        }
     }
 }
 
 fun Context.isCharging(): Flow<Boolean> = callbackFlow {
     val receiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            trySend(intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) != 0)
+            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+            trySend(plugged > 0)
         }
     }
-    registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val sticky = registerReceiverCompatAndReturn(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    if (sticky != null) {
+        trySend(sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) > 0)
+    }
     awaitClose {
-        unregisterReceiver(receiver)
+        try {
+            unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+}
+
+@SuppressLint("UnspecifiedRegisterReceiverFlag")
+private fun Context.registerReceiverCompatAndReturn(
+    receiver: BroadcastReceiver,
+    intentFilter: IntentFilter
+): Intent? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        registerReceiver(receiver, intentFilter, RECEIVER_EXPORTED)
+    } else {
+        registerReceiver(receiver, intentFilter)
     }
 }
 
@@ -284,9 +340,19 @@ fun Context.onPackageChanged(changingPackageName: String, sendInitial: Boolean =
 
     }
     if(sendInitial) trySend(Unit)
-    launcherApps.registerCallback(listener)
+    val registered = try {
+        launcherApps.registerCallback(listener)
+        true
+    } catch (_: Exception) {
+        false
+    }
     awaitClose {
-        launcherApps.unregisterCallback(listener)
+        if (registered) {
+            try {
+                launcherApps.unregisterCallback(listener)
+            } catch (_: Exception) {
+            }
+        }
     }
 }.flowOn(Dispatchers.Main)
 

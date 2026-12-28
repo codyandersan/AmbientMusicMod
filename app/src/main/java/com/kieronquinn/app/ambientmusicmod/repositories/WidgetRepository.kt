@@ -166,9 +166,10 @@ class WidgetRepositoryImpl(
         PendingIntent.FLAG_IMMUTABLE
     )
 
-    private val nnfpClicked = context.broadcastReceiverAsFlow(INTENT_ACTION_REQUEST_RECOGNITION)
+    private val nnfpClicked =
+        context.broadcastReceiverAsFlow(INTENT_ACTION_REQUEST_RECOGNITION, exported = false)
     private val onDemandClicked =
-        context.broadcastReceiverAsFlow(INTENT_ACTION_REQUEST_ON_DEMAND_RECOGNITION)
+        context.broadcastReceiverAsFlow(INTENT_ACTION_REQUEST_ON_DEMAND_RECOGNITION, exported = false)
     private val shadow = settings.lockscreenOverlayShadowEnabled.asFlow()
 
     private val widgets = widgetChanged.map {

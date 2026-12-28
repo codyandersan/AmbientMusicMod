@@ -22,6 +22,9 @@ import static com.google.android.as.oss.grpc.impl.PcsSecurityPolicies.untrustedP
 import android.content.Context;
 import android.os.IBinder;
 import androidx.annotation.Nullable;
+import androidx.lifecycle.Lifecycle;
+import androidx.lifecycle.LifecycleEventObserver;
+import androidx.lifecycle.LifecycleOwner;
 
 import com.google.android.as.oss.grpc.GrpcServerEndpointConfiguration;
 import com.google.android.as.oss.grpc.GrpcServerEndpointConfigurator;
@@ -32,6 +35,7 @@ import dagger.hilt.components.SingletonComponent;
 import io.grpc.BindableService;
 import io.grpc.CompressorRegistry;
 import io.grpc.DecompressorRegistry;
+import io.grpc.Server;
 import io.grpc.binder.AndroidComponentAddress;
 import io.grpc.binder.BinderServerBuilder;
 import io.grpc.binder.IBinderReceiver;
@@ -45,13 +49,12 @@ import javax.inject.Inject;
  * implementations provided via a {@link GrpcServerEndpointConfiguration}.
  *
  * <p>TODO: Pick an executor for {@link BinderServerBuilder}.
- *
- * <p>TODO: Use LifecycleOnDestroyHelper to ensure any ongoing calls are cancelled if the service
- * goes down.
  */
 @Module
 @InstallIn(SingletonComponent.class)
 final class GrpcServerEndpointConfiguratorImpl implements GrpcServerEndpointConfigurator {
+
+  @Nullable private volatile Server activeServer;
 
   @Inject
   GrpcServerEndpointConfiguratorImpl() {}
@@ -92,7 +95,37 @@ final class GrpcServerEndpointConfiguratorImpl implements GrpcServerEndpointConf
     for (BindableService service : configuration.getServices()) {
       builder.addService(service);
     }
-    builder.build().start();
+    shutdownServer();
+    final Server startedServer = builder.build().start();
+    activeServer = startedServer;
+    if (context instanceof LifecycleOwner) {
+      ((LifecycleOwner) context)
+          .getLifecycle()
+          .addObserver(
+              (LifecycleEventObserver)
+                  (source, event) -> {
+                    if (event == Lifecycle.Event.ON_DESTROY) {
+                      shutdownServer(startedServer);
+                    }
+                  });
+    }
+  }
+
+  private synchronized void shutdownServer() {
+    Server current = activeServer;
+    activeServer = null;
+    if (current != null && !current.isShutdown()) {
+      current.shutdownNow();
+    }
+  }
+
+  private synchronized void shutdownServer(Server target) {
+    if (activeServer == target) {
+      activeServer = null;
+    }
+    if (!target.isShutdown()) {
+      target.shutdownNow();
+    }
   }
 
   private InboundParcelablePolicy buildInboundParcelablePolicy() {

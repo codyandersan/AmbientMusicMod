@@ -57,7 +57,12 @@ class DownloadDiagnosticsRepositoryImpl(
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    private val dnsExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+        Thread(r, "DiagnosticsDns").apply { isDaemon = true }
+    }
 
     override fun runAllDiagnostics(): Flow<List<DownloadDiagnosticsRepository.DiagnosticCheck>> = flow {
         val checks = mutableListOf(
@@ -141,20 +146,34 @@ class DownloadDiagnosticsRepositoryImpl(
         // 3. DNS & HTTPS: storage.googleapis.com
         val activeManifestRaw = deviceConfigRepository.indexManifest.get()
         val activeManifestUrl = ManifestUrlParser.extractHttpsUrl(activeManifestRaw)
+        val hasValidManifestUrl = activeManifestUrl.startsWith("https://", ignoreCase = true)
         updateCheck(2, DownloadDiagnosticsRepository.CheckStatus.RUNNING, "Resolving DNS and testing HTTPS...")
-        val res3 = testDnsAndHttps(
-            host = "storage.googleapis.com",
-            testUrl = activeManifestUrl
-        )
+        val res3 = if (hasValidManifestUrl) {
+            testDnsAndHttps(
+                host = "storage.googleapis.com",
+                testUrl = activeManifestUrl
+            )
+        } else {
+            Triple(
+                DownloadDiagnosticsRepository.CheckStatus.FAILED,
+                "Invalid manifest URL (must start with https://): $activeManifestRaw",
+                0L
+            )
+        }
         updateCheck(2, res3.first, res3.second, res3.third)
 
         // 4. Manifest Fetch & Parse
         updateCheck(3, DownloadDiagnosticsRepository.CheckStatus.RUNNING, "Fetching and parsing $activeManifestUrl...")
         val t4Start = SystemClock.elapsedRealtime()
         var parsedManifest: SuperpacksManifest? = null
-        try {
+        if (!hasValidManifestUrl) {
+            val dur = SystemClock.elapsedRealtime() - t4Start
+            val msg = "Invalid manifest URL (must start with https://): $activeManifestRaw"
+            downloadLogRepository.logError(TAG, "Diagnostics #4 failed: $msg")
+            updateCheck(3, DownloadDiagnosticsRepository.CheckStatus.FAILED, msg, dur)
+        } else try {
             val req = Request.Builder().url(activeManifestUrl).get().build()
-            client.newCall(req).execute().use { resp ->
+            executeCancellable(req) { resp ->
                 val dur = SystemClock.elapsedRealtime() - t4Start
                 if (!resp.isSuccessful) {
                     val msg = "HTTP ${resp.code} ${resp.message} from $activeManifestUrl"
@@ -183,6 +202,8 @@ class DownloadDiagnosticsRepositoryImpl(
                     updateCheck(3, DownloadDiagnosticsRepository.CheckStatus.PASSED, msg, dur)
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val dur = SystemClock.elapsedRealtime() - t4Start
             val msg = "${e.javaClass.simpleName}: ${e.message} (URL: $activeManifestUrl)"
@@ -203,7 +224,7 @@ class DownloadDiagnosticsRepositoryImpl(
                 .header("Range", "bytes=0-1023")
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
+            executeCancellable(req) { resp ->
                 val dur = SystemClock.elapsedRealtime() - t5Start
                 val stream = resp.body?.byteStream()
                 var bytesRead = 0
@@ -234,6 +255,8 @@ class DownloadDiagnosticsRepositoryImpl(
                     updateCheck(4, st, msg, dur)
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val dur = SystemClock.elapsedRealtime() - t5Start
             val msg = "${e.javaClass.simpleName}: ${e.message} (URL: $testPackUrl)"
@@ -257,13 +280,17 @@ class DownloadDiagnosticsRepositoryImpl(
                 updateCheck(5, DownloadDiagnosticsRepository.CheckStatus.FAILED, msg, dur)
             } else {
                 val apiCompatible = ApiRepository.assertCompatibility()
-                val pamService = ambientServiceRepository.getService()
-                val pamPing = try {
-                    pamService?.ping() == true
-                } catch (e: Exception) {
-                    false
-                }
-                val shizukuReady = shizukuServiceRepository.assertReady()
+                val pamPing = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                    val pamService = ambientServiceRepository.getService()
+                    try {
+                        pamService?.ping() == true
+                    } catch (e: Exception) {
+                        false
+                    }
+                } ?: false
+                val shizukuReady = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                    shizukuServiceRepository.assertReady()
+                } ?: false
                 val dur = SystemClock.elapsedRealtime() - t6Start
                 val msg = "PAM installed: v${pamInfo.versionName} (${pamInfo.longVersionCode}), " +
                     "API compatible=$apiCompatible, IRecognitionService ping=$pamPing, Shizuku ready=$shizukuReady"
@@ -277,6 +304,8 @@ class DownloadDiagnosticsRepositoryImpl(
                 }
                 updateCheck(5, status, msg, dur)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val dur = SystemClock.elapsedRealtime() - t6Start
             val msg = "${e.javaClass.simpleName}: ${e.message}"
@@ -352,20 +381,52 @@ class DownloadDiagnosticsRepositoryImpl(
         downloadLogRepository.logInfo(TAG, "=== Download Diagnostics Suite Finished ===")
     }.flowOn(Dispatchers.IO)
 
-    private fun testDnsAndHttps(
+    private suspend fun <T> executeCancellable(
+        request: Request,
+        block: suspend (okhttp3.Response) -> T
+    ): T {
+        val call = client.newCall(request)
+        val response = kotlinx.coroutines.suspendCancellableCoroutine<okhttp3.Response> { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (cont.isActive) cont.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(response))
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+        return response.use { block(it) }
+    }
+
+    private suspend fun testDnsAndHttps(
         host: String,
         testUrl: String
     ): Triple<DownloadDiagnosticsRepository.CheckStatus, String, Long> {
         val start = SystemClock.elapsedRealtime()
         return try {
-            val addresses = InetAddress.getAllByName(host)
+            val dnsFuture = dnsExecutor.submit<Array<InetAddress>> {
+                InetAddress.getAllByName(host)
+            }
+            val addresses = try {
+                dnsFuture.get(10, TimeUnit.SECONDS)
+            } catch (e: java.util.concurrent.TimeoutException) {
+                dnsFuture.cancel(true)
+                throw e
+            }
             val ipList = addresses.joinToString(", ") { it.hostAddress ?: "?" }
             val dnsTime = SystemClock.elapsedRealtime() - start
 
             val req = Request.Builder().url(testUrl).head().build()
-            var code: Int
-            var message: String
-            client.newCall(req).execute().use { resp ->
+            var code = 0
+            var message = ""
+            executeCancellable(req) { resp ->
                 code = resp.code
                 message = resp.message
             }
@@ -376,7 +437,7 @@ class DownloadDiagnosticsRepositoryImpl(
                     .header("Range", "bytes=0-255")
                     .get()
                     .build()
-                client.newCall(getReq).execute().use { resp ->
+                executeCancellable(getReq) { resp ->
                     code = resp.code
                     message = resp.message
                 }
@@ -396,6 +457,8 @@ class DownloadDiagnosticsRepositoryImpl(
                 downloadLogRepository.logWarn(TAG, "Host check [$host] HTTP error: $detail")
                 Triple(DownloadDiagnosticsRepository.CheckStatus.FAILED, detail, totalTime)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val totalTime = SystemClock.elapsedRealtime() - start
             val detail = "FAILED (${totalTime}ms): ${e.javaClass.simpleName}: ${e.message}"

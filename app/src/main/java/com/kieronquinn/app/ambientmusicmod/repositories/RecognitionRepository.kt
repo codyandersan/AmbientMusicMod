@@ -15,6 +15,7 @@ import com.kieronquinn.app.ambientmusicmod.utils.extensions.safeRegisterContentO
 import com.kieronquinn.app.pixelambientmusic.IRecognitionCallback
 import com.kieronquinn.app.pixelambientmusic.IRecognitionService
 import com.kieronquinn.app.pixelambientmusic.model.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
@@ -22,7 +23,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -97,26 +101,29 @@ class RecognitionRepositoryImpl(
             }
         }
         val settings = remoteSettings.getRemoteSettings().first()
-        if(settings !is SettingsState.Available || !settings.mainEnabled){
+        if (settings !is SettingsState.Available || !settings.mainEnabled) {
             trySend(RecognitionState.Error(ErrorReason.DISABLED))
             close()
+            return@callbackFlow
         }
-        var hasStarted = false
-        async {
+        val hasStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val timeoutJob = async {
             delay(RECOGNITION_CALLBACK_TIMEOUT)
-            if(!hasStarted){
+            if (hasStarted.compareAndSet(false, true)) {
                 trySend(RecognitionState.Error(ErrorReason.TIMEOUT))
                 close()
             }
         }
         val callback = object: IRecognitionCallback.Stub() {
             override fun onRecordingStarted() {
-                hasStarted = true
+                hasStarted.set(true)
+                timeoutJob.cancel()
                 trySend(RecognitionState.Recording(source))
             }
 
             override fun onRecognitionStarted() {
-                hasStarted = true
+                hasStarted.set(true)
+                timeoutJob.cancel()
                 trySend(RecognitionState.Recognising(source))
             }
 
@@ -124,31 +131,47 @@ class RecognitionRepositoryImpl(
                 result: RecognitionResult,
                 metadata: RecognitionMetadata?
             ) {
-                hasStarted = true
+                hasStarted.set(true)
+                timeoutJob.cancel()
                 trySend(RecognitionState.Recognised(result, metadata))
                 close()
             }
 
             override fun onRecognitionFailed(result: RecognitionFailure) {
-                hasStarted = true
+                hasStarted.set(true)
+                timeoutJob.cancel()
                 trySend(RecognitionState.Failed(result))
                 close()
             }
         }
         val metadata = RecognitionCallbackMetadata(source, includeAudio)
         val service = getService() ?: run {
-            hasStarted = true
+            hasStarted.set(true)
+            timeoutJob.cancel()
             trySend(RecognitionState.Error(ErrorReason.API_INCOMPATIBLE))
             close()
             return@callbackFlow
         }
-        val callbackId = service.addRecognitionCallback(callback, metadata)
-        requestBlock(service)
+        val callbackId = try {
+            service.addRecognitionCallback(callback, metadata).also {
+                requestBlock(service)
+            }
+        } catch (_: Exception) {
+            hasStarted.set(true)
+            timeoutJob.cancel()
+            trySend(RecognitionState.Error(ErrorReason.API_INCOMPATIBLE))
+            close()
+            return@callbackFlow
+        }
         awaitClose {
+            timeoutJob.cancel()
             callbackId?.let {
                 //We need to disconnect regardless, even if the flow scope has gone
                 GlobalScope.launch {
-                    getService()?.removeRecognitionCallback(it)
+                    try {
+                        getService()?.removeRecognitionCallback(it)
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -178,31 +201,35 @@ class RecognitionRepositoryImpl(
     }
 
     private fun loadLatestRecognition(): LastRecognisedSong? {
-        val cursor = contentResolver.safeQuery(
-            URI_HISTORY,
-            arrayOf(COLUMN_HISTORY_TIMESTAMP, COLUMN_HISTORY_HISTORY_ENTRY),
-            null,
-            null,
-            "$COLUMN_HISTORY_TIMESTAMP DESC"
-        )
-        if(cursor == null || cursor.count == 0 || cursor.isAfterLast) return null
-        cursor.moveToFirst()
-        val timestamp = cursor.getLong(0)
-        val historyEntry = cursor.getBlob(1)
-        if(timestamp == 0L || historyEntry == null) return null
-        val entry = HistoryData.Item.parseFrom(historyEntry)
-        return LastRecognisedSong(
-            entry.track.title,
-            entry.track.artist,
-            timestamp,
-            if(entry.source == "ON_DEMAND") RecognitionSource.ON_DEMAND else RecognitionSource.NNFP
-        )
+        return try {
+            contentResolver.safeQuery(
+                URI_HISTORY,
+                arrayOf(COLUMN_HISTORY_TIMESTAMP, COLUMN_HISTORY_HISTORY_ENTRY),
+                null,
+                null,
+                "$COLUMN_HISTORY_TIMESTAMP DESC"
+            )?.use { cursor ->
+                if (!cursor.moveToFirst() || cursor.columnCount < 2) return@use null
+                val timestamp = if (cursor.isNull(0)) 0L else cursor.getLong(0)
+                val historyEntry = if (cursor.isNull(1)) null else cursor.getBlob(1)
+                if (timestamp == 0L || historyEntry == null) return@use null
+                val entry = HistoryData.Item.parseFrom(historyEntry)
+                LastRecognisedSong(
+                    entry.track.title,
+                    entry.track.artist,
+                    timestamp,
+                    if (entry.source == "ON_DEMAND") RecognitionSource.ON_DEMAND else RecognitionSource.NNFP
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override fun getLatestRecognition(): Flow<LastRecognisedSong?> = callbackFlow {
         val observer = object: ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                trySend(loadLatestRecognition())
+                trySend(Unit)
             }
         }
         contentResolver.safeRegisterContentObserver(
@@ -210,10 +237,15 @@ class RecognitionRepositoryImpl(
             true,
             observer
         )
-        trySend(loadLatestRecognition())
+        trySend(Unit)
         awaitClose {
-            contentResolver.unregisterContentObserver(observer)
+            try {
+                contentResolver.unregisterContentObserver(observer)
+            } catch (_: Exception) {
+            }
         }
-    }
+    }.conflate().map {
+        loadLatestRecognition()
+    }.flowOn(Dispatchers.IO)
 
 }

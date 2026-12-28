@@ -24,13 +24,21 @@ class DownloadDiagnosticsFragment : BaseSettingsFragment(), BackAvailable {
 
     private val viewModel by viewModel<DownloadDiagnosticsViewModel>()
 
-    override val adapter by lazy {
-        DownloadDiagnosticsAdapter(binding.settingsBaseRecyclerView, emptyList())
-    }
+    private var _adapter: DownloadDiagnosticsAdapter? = null
+    override val adapter: DownloadDiagnosticsAdapter
+        get() = _adapter ?: DownloadDiagnosticsAdapter(
+            binding.settingsBaseRecyclerView, emptyList()
+        ).also { _adapter = it }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         setupState()
+    }
+
+    override fun onDestroyView() {
+        binding.settingsBaseRecyclerView.adapter = null
+        _adapter = null
+        super.onDestroyView()
     }
 
     private fun setupState() {

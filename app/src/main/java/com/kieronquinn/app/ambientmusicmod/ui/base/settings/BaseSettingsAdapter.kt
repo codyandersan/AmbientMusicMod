@@ -18,10 +18,6 @@ import com.kieronquinn.app.ambientmusicmod.model.settings.BaseSettingsItemType
 import com.kieronquinn.app.ambientmusicmod.model.settings.GenericSettingsItem
 import com.kieronquinn.app.ambientmusicmod.model.settings.GenericSettingsItem.GenericSettingsItemType
 import com.kieronquinn.app.ambientmusicmod.ui.views.LifecycleAwareRecyclerView
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.onChanged
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.onClicked
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.onLongClicked
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.whenResumed
 import com.kieronquinn.monetcompat.core.MonetCompat
 import com.kieronquinn.monetcompat.extensions.views.applyMonetLight
 
@@ -44,7 +40,7 @@ abstract class BaseSettingsAdapter(
                     oldItem: BaseSettingsItem,
                     newItem: BaseSettingsItem
                 ): Boolean {
-                    return newItem.deepEquals(newItem)
+                    return oldItem.deepEquals(newItem)
                 }
             }
         }
@@ -63,6 +59,7 @@ abstract class BaseSettingsAdapter(
     @CallSuper
     open fun getItemId(item: BaseSettingsItem): Long {
         return when(item){
+            is GenericSettingsItem.Header -> item.text.hashCode().toLong()
             is GenericSettingsItem.Setting -> item.title.hashCode().toLong()
             is GenericSettingsItem.SwitchSetting -> item.title.hashCode().toLong()
             else -> item.itemType.itemIndex.toLong()
@@ -128,9 +125,9 @@ abstract class BaseSettingsAdapter(
      *  Updates the list via [DiffUtil], and scrolls to the top if the size has changed
      */
     fun update(newList: List<BaseSettingsItem>, recyclerView: LifecycleAwareRecyclerView, forceScroll: Boolean = false) {
+        val hasChangedSize = items.size != newList.size
+        items = newList
         submitList(newList) {
-            val hasChangedSize = items.size != newList.size
-            items = newList
             if(hasChangedSize || forceScroll) {
                 recyclerView.scrollToPosition(0)
             }
@@ -144,10 +141,8 @@ abstract class BaseSettingsAdapter(
     private fun GenericViewHolder.Switch.setup(item: GenericSettingsItem.Switch) = with(binding) {
         itemSettingsSwitchSwitch.isChecked = item.enabled
         itemSettingsSwitchSwitch.text = item.text
-        whenResumed {
-            binding.itemSettingsSwitchSwitch.onClicked().collect {
-                item.onChanged(!itemSettingsSwitchSwitch.isChecked)
-            }
+        itemSettingsSwitchSwitch.setOnClickListener {
+            item.onChanged(!itemSettingsSwitchSwitch.isChecked)
         }
     }
 
@@ -158,16 +153,13 @@ abstract class BaseSettingsAdapter(
         itemSettingsTextContent.text = item.subtitle
         itemSettingsTextContent.isVisible = item.subtitle.isNotEmpty()
         itemSettingsTextIcon.setImageResource(item.icon)
-        whenResumed {
-            root.onClicked().collect {
-                item.onClick()
-            }
+        root.setOnClickListener {
+            item.onClick()
         }
         if(item.onLongClick != null){
-            whenResumed {
-                root.onLongClicked().collect {
-                    item.onLongClick.invoke()
-                }
+            root.setOnLongClickListener {
+                item.onLongClick.invoke()
+                true
             }
         }else{
             root.setOnLongClickListener(null)
@@ -180,14 +172,13 @@ abstract class BaseSettingsAdapter(
         itemSettingsSwitchContent.text = item.subtitle
         itemSettingsSwitchContent.isVisible = item.subtitle.isNotEmpty()
         itemSettingsSwitchIcon.setImageResource(item.icon)
+        itemSettingsSwitchSwitch.setOnCheckedChangeListener(null)
         itemSettingsSwitchSwitch.isChecked = item.checked
         itemSettingsSwitchSwitch.isEnabled = item.enabled
         itemSettingsSwitchSwitch.applyMonetLight()
-        whenResumed {
-            binding.itemSettingsSwitchSwitch.onChanged().collect {
-                if(!item.enabled) return@collect
-                item.onChanged(it)
-            }
+        itemSettingsSwitchSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if(!item.enabled) return@setOnCheckedChangeListener
+            item.onChanged(isChecked)
         }
         binding.root.setOnClickListener {
             if(!item.enabled) return@setOnClickListener
@@ -204,10 +195,8 @@ abstract class BaseSettingsAdapter(
         itemSettingsTextSpace.isVisible = item.icon == null
         itemSettingsTextContent.isVisible = item.subtitle.isNotEmpty()
         itemSettingsTextIcon.setImageDrawable(item.icon)
-        whenResumed {
-            root.onClicked().collect {
-                it.showDropdown(item)
-            }
+        root.setOnClickListener { view ->
+            view.showDropdown(item)
         }
     }
 

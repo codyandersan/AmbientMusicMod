@@ -6,6 +6,7 @@ import android.content.Intent
 import android.database.ContentObserver
 import android.database.Cursor
 import android.net.Uri
+import android.os.RemoteException
 import com.kieronquinn.app.ambientmusicmod.repositories.ApiRepository
 
 fun ContentResolver.safeQuery(
@@ -18,8 +19,13 @@ fun ContentResolver.safeQuery(
     ApiRepository.assertCompatibility()
     return try {
         query(uri, projection, selection, selectionArgs, sortOrder)
-    }catch (e: SecurityException){
-        //Provider not found
+    } catch (e: SecurityException) {
+        null
+    } catch (e: RemoteException) {
+        null
+    } catch (e: IllegalArgumentException) {
+        null
+    } catch (e: IllegalStateException) {
         null
     }
 }
@@ -33,8 +39,13 @@ fun ContentResolver.safeUpdate(
     ApiRepository.assertCompatibility()
     return try {
         update(uri, values, selection, selectionArgs)
-    }catch (e: SecurityException){
-        //Provider not found
+    } catch (e: SecurityException) {
+        0
+    } catch (e: RemoteException) {
+        0
+    } catch (e: IllegalArgumentException) {
+        0
+    } catch (e: IllegalStateException) {
         0
     }
 }
@@ -47,8 +58,13 @@ fun ContentResolver.safeDelete(
     ApiRepository.assertCompatibility()
     return try {
         delete(uri, selection, selectionArgs)
-    }catch (e: SecurityException){
-        //Provider not found
+    } catch (e: SecurityException) {
+        0
+    } catch (e: RemoteException) {
+        0
+    } catch (e: IllegalArgumentException) {
+        0
+    } catch (e: IllegalStateException) {
         0
     }
 }
@@ -56,9 +72,13 @@ fun ContentResolver.safeDelete(
 fun ContentResolver.safeRegisterContentObserver(
     uri: Uri, notifyForDescendants: Boolean, observer: ContentObserver
 ) {
-    return try {
+    try {
         registerContentObserver(uri, notifyForDescendants, observer)
-    }catch (e: SecurityException){
+    } catch (e: SecurityException) {
+        //Provider not found
+    } catch (e: IllegalArgumentException) {
+        //Provider not found
+    } catch (e: IllegalStateException) {
         //Provider not found
     }
 }
@@ -67,5 +87,9 @@ fun ContentResolver.takeUriPermission(
     uri: Uri,
     flags: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 ) {
-    takePersistableUriPermission(uri, flags)
+    try {
+        takePersistableUriPermission(uri, flags)
+    } catch (_: SecurityException) {
+    } catch (_: IllegalArgumentException) {
+    }
 }

@@ -97,7 +97,7 @@ class NowPlayingViewModelImpl(
 
     override val state = reloadBus.flatMapLatest {
         remoteSettingsRepository
-            .getRemoteSettings(viewModelScope)
+            .getRemoteSettings()
             .filterNotNull().mapLatest {
                 State.Loaded(it)
             }

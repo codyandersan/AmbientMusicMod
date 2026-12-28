@@ -27,23 +27,29 @@ import com.kieronquinn.app.ambientmusicmod.utils.extensions.firstNotNull
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.getNetworkCapabilities
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.isCharging
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 abstract class UpdatesViewModel: ViewModel() {
 
     abstract fun reload(clearCache: Boolean = false)
     abstract val state: StateFlow<State>
+    abstract val isRefreshing: StateFlow<Boolean>
     abstract val toastBus: SharedFlow<String>
 
     abstract fun onShardsUpdateClicked(shardsState: ShardsState)
@@ -141,20 +147,35 @@ class UpdatesViewModelImpl(
         private const val MIN_MULTIPLE_COUNTRIES_VERSION_CODE = 120L
     }
 
-    private val reloadBus = MutableStateFlow(Pair(System.currentTimeMillis(), false))
+    private val reloadBus = MutableStateFlow(System.currentTimeMillis())
+    private val pendingClearCache = AtomicBoolean(false)
+    private val _isRefreshing = MutableStateFlow(false)
+    override val isRefreshing = _isRefreshing.asStateFlow()
     private val importExportStateFlow = MutableStateFlow<ImportExportState?>(null)
-    private val _toastBus = MutableSharedFlow<String>()
+    private var importExportJob: Job? = null
+    private val _toastBus = MutableSharedFlow<String>(extraBufferCapacity = 1)
     override val toastBus = _toastBus.asSharedFlow()
 
     private val automaticDatabaseUpdates = settingsRepository.automaticMusicDatabaseUpdates
     @Volatile private var lastAutoTriggeredManifestUrl: String? = null
+    @Volatile private var lastShardsState: ShardsState? = null
 
     private fun getAmmState(clearCache: Boolean) = flow {
         emit(updatesRepository.getAMMUpdateState(clearCache))
+    }.catch { error ->
+        emit(UpdateState.FailedToFetchUpdate(error.message ?: "Failed to check AMM updates"))
     }.flowOn(Dispatchers.IO)
 
     private fun getPamState(clearCache: Boolean) = flow {
         emit(updatesRepository.getPAMUpdateState(ignoreCache = clearCache))
+    }.catch { error ->
+        emit(UpdateState.FailedToFetchUpdate(error.message ?: "Failed to check PAM updates"))
+    }.flowOn(Dispatchers.IO)
+
+    private fun getShardsState(clearCache: Boolean) = flow {
+        emit(shardsRepository.getShardsState(clearCache).firstNotNull())
+    }.catch {
+        lastShardsState?.let { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     private val downloadState = combine(
@@ -177,12 +198,16 @@ class UpdatesViewModelImpl(
             }
             else -> ShardDownloadState.DOWNLOADING
         }
+    }.catch {
+        emit(null)
     }
 
-    override val state = reloadBus.flatMapLatest { reloadArgs ->
+    override val state = reloadBus.flatMapLatest {
+        val clearCache = pendingClearCache.getAndSet(false)
         combine(
-            getAmmState(reloadArgs.second),
-            getPamState(reloadArgs.second),
+            getAmmState(clearCache),
+            getPamState(clearCache),
+            getShardsState(clearCache),
             downloadState,
             automaticDatabaseUpdates.asFlow(),
             shardsCacheRepository.downloadState,
@@ -190,15 +215,17 @@ class UpdatesViewModelImpl(
         ) { args ->
             val amm = args[0] as UpdateState
             val pam = args[1] as UpdateState
-            val download = args[2] as ShardDownloadState?
-            val automaticUpdates = args[3] as Boolean
-            val cacheDlState = args[4] as ShardsCacheRepository.DatabaseDownloadState
-            val ieState = args[5] as ImportExportState?
+            val rawShards = args[2] as ShardsState
+            val download = args[3] as ShardDownloadState?
+            val automaticUpdates = args[4] as Boolean
+            val cacheDlState = args[5] as ShardsCacheRepository.DatabaseDownloadState
+            val ieState = args[6] as ImportExportState?
 
-            val shards = shardsRepository.getShardsState(reloadArgs.second).firstNotNull().apply {
-                this.downloadState = download
-                this.cacheDownloadState = cacheDlState
-            }
+            lastShardsState = rawShards
+            val shards = rawShards.copy(
+                downloadState = download,
+                cacheDownloadState = cacheDlState
+            )
             val supportsMultipleCountries = when(pam) {
                 is UpdateState.UpToDate -> {
                     pam.localVersionCode >= MIN_MULTIPLE_COUNTRIES_VERSION_CODE
@@ -208,7 +235,8 @@ class UpdatesViewModelImpl(
                 }
                 else -> true
             }
-            if(automaticUpdates && shards.updateAvailable && shards.remote != null &&
+            if(automaticUpdates && shards.remote != null &&
+                shards.remote.versionCode > shards.local.versionCode &&
                 shards.remote.url != lastAutoTriggeredManifestUrl
             ){
                 lastAutoTriggeredManifestUrl = shards.remote.url
@@ -216,6 +244,7 @@ class UpdatesViewModelImpl(
                 shardsCacheRepository.startForegroundDownload(force = false)
             }
             val cacheSummary = shardsCacheRepository.getCacheSummary()
+            _isRefreshing.value = false
             State.Loaded(
                 shardsState = shards,
                 ammState = amm,
@@ -225,12 +254,20 @@ class UpdatesViewModelImpl(
                 cacheSummary = cacheSummary,
                 importExportState = ieState
             )
+        }.catch {
+            _isRefreshing.value = false
+        }.onCompletion {
+            _isRefreshing.value = false
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, State.Loading)
 
     override fun reload(clearCache: Boolean) {
+        if (clearCache) {
+            pendingClearCache.set(true)
+            _isRefreshing.value = true
+        }
         viewModelScope.launch {
-            reloadBus.emit(Pair(System.currentTimeMillis(), clearCache))
+            reloadBus.emit(System.currentTimeMillis())
         }
     }
 
@@ -240,13 +277,17 @@ class UpdatesViewModelImpl(
         }
     }
 
+    private suspend fun updateManifestIfNewer(shardsState: ShardsState? = (state.value as? State.Loaded)?.shardsState) {
+        val remote = shardsState?.remote ?: return
+        if (remote.versionCode > shardsState.local.versionCode) {
+            deviceConfigRepository.indexManifest.set(remote.url)
+        }
+    }
+
     override fun onShardsUpdateClicked(shardsState: ShardsState) {
         viewModelScope.launch {
             promptBatteryExemptionIfNeeded()
-            val remoteUrl = shardsState.remote?.url
-            if (remoteUrl != null && shardsState.updateAvailable) {
-                deviceConfigRepository.indexManifest.set(remoteUrl)
-            }
+            updateManifestIfNewer(shardsState)
             shardsCacheRepository.startForegroundDownload(force = true)
             jobsRepository.forceExpediteJobs()
         }
@@ -255,6 +296,7 @@ class UpdatesViewModelImpl(
     override fun onForceRunDownloadClicked() {
         viewModelScope.launch {
             promptBatteryExemptionIfNeeded()
+            updateManifestIfNewer()
             shardsCacheRepository.startForegroundDownload(force = true)
             jobsRepository.forceExpediteJobs()
             _toastBus.emit("Started resumable database download & expedited Now Playing jobs")
@@ -264,6 +306,7 @@ class UpdatesViewModelImpl(
     override fun onRetryDownloadNowClicked() {
         viewModelScope.launch {
             promptBatteryExemptionIfNeeded()
+            updateManifestIfNewer()
             shardsCacheRepository.startForegroundDownload(force = false)
             jobsRepository.forceExpediteJobs()
             _toastBus.emit("Retrying database download...")
@@ -291,29 +334,49 @@ class UpdatesViewModelImpl(
     }
 
     override fun onImportFromUri(uri: Uri, isTreeUri: Boolean) {
-        viewModelScope.launch {
-            shardsCacheRepository.importFromUri(uri, isTreeUri).collect { st ->
-                importExportStateFlow.value = st
-                if (st is ImportExportState.Completed) {
-                    _toastBus.emit(st.summaryMessage)
-                    reload(false)
-                } else if (st is ImportExportState.Failed) {
-                    _toastBus.emit(st.errorMessage)
+        if (importExportJob?.isActive == true) {
+            _toastBus.tryEmit("Import or export already in progress")
+            return
+        }
+        importExportJob = viewModelScope.launch {
+            shardsCacheRepository.importFromUri(uri, isTreeUri)
+                .catch { error ->
+                    val failed = ImportExportState.Failed(error.message ?: "Import failed")
+                    importExportStateFlow.value = failed
+                    _toastBus.emit(failed.errorMessage)
                 }
-            }
+                .collect { st ->
+                    importExportStateFlow.value = st
+                    if (st is ImportExportState.Completed) {
+                        _toastBus.emit(st.summaryMessage)
+                        reload(false)
+                    } else if (st is ImportExportState.Failed) {
+                        _toastBus.emit(st.errorMessage)
+                    }
+                }
         }
     }
 
     override fun onExportCacheToZip(uri: Uri) {
-        viewModelScope.launch {
-            shardsCacheRepository.exportCacheToZip(uri).collect { st ->
-                importExportStateFlow.value = st
-                if (st is ImportExportState.Completed) {
-                    _toastBus.emit(st.summaryMessage)
-                } else if (st is ImportExportState.Failed) {
-                    _toastBus.emit(st.errorMessage)
+        if (importExportJob?.isActive == true) {
+            _toastBus.tryEmit("Import or export already in progress")
+            return
+        }
+        importExportJob = viewModelScope.launch {
+            shardsCacheRepository.exportCacheToZip(uri)
+                .catch { error ->
+                    val failed = ImportExportState.Failed(error.message ?: "Export failed")
+                    importExportStateFlow.value = failed
+                    _toastBus.emit(failed.errorMessage)
                 }
-            }
+                .collect { st ->
+                    importExportStateFlow.value = st
+                    if (st is ImportExportState.Completed) {
+                        _toastBus.emit(st.summaryMessage)
+                    } else if (st is ImportExportState.Failed) {
+                        _toastBus.emit(st.errorMessage)
+                    }
+                }
         }
     }
 

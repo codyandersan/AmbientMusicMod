@@ -8,8 +8,11 @@ import com.kieronquinn.app.ambientmusicmod.service.AmbientMusicModForegroundServ
 class BootReceiver: BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        if(intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        AmbientMusicModForegroundService.start(context, true)
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        try {
+            AmbientMusicModForegroundService.start(context, false)
+        } catch (_: Exception) {
+        }
     }
 
 }

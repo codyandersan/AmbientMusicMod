@@ -34,6 +34,7 @@ import com.kieronquinn.app.ambientmusicmod.repositories.SettingsRepository
 import com.kieronquinn.app.ambientmusicmod.repositories.ShizukuServiceRepository
 import com.kieronquinn.app.ambientmusicmod.utils.accessibility.LifecycleAccessibilityService
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.*
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -67,13 +68,18 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
     private val accessibilityWindowPackage = MutableStateFlow<String?>(null)
     private val lockscreenOverlayState = MutableStateFlow<OverlayState?>(null)
     private var currentBinding: OverlayBinding? = null
+    private var clickJob: Job? = null
 
-    private val systemUiPackage = shizukuService.isReady.mapLatest {
-        shizukuService.runWithService { it.systemUIPackageName }.unwrap() ?: "com.android.systemui"
+    private val systemUiPackage by lazy {
+        shizukuService.isReady.mapLatest {
+            shizukuService.runWithService { it.systemUIPackageName }.unwrap() ?: "com.android.systemui"
+        }
     }
 
-    private val lockScreenText = systemUiPackage.mapLatest {
-        getString(it, "accessibility_desc_lock_screen", true)
+    private val lockScreenText by lazy {
+        systemUiPackage.mapLatest {
+            getString(it, "accessibility_desc_lock_screen", true)
+        }
     }
 
     private val darkWallpaperText by lazy {
@@ -81,35 +87,45 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
             .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
     }
 
-    private val overlayTextColour = settings.lockscreenOverlayColour.asFlow()
-        .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val overlayTextColour by lazy {
+        settings.lockscreenOverlayColour.asFlow()
+            .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    }
 
-    private val overlayCustomTextColour = settings.lockscreenOverlayCustomColour.asFlow()
-        .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val overlayCustomTextColour by lazy {
+        settings.lockscreenOverlayCustomColour.asFlow()
+            .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    }
 
-    private val overlayShadow = settings.lockscreenOverlayShadowEnabled.asFlow()
-        .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val overlayShadow by lazy {
+        settings.lockscreenOverlayShadowEnabled.asFlow()
+            .stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    }
 
-    private val mainSwitch = combine(
-        remoteSettings.getRemoteSettings(lifecycleScope).filterNotNull(),
-        accessibility.enabled
-    ) { remote, overlay ->
-        remote is SettingsState.Available && remote.mainEnabled && overlay
+    private val mainSwitch by lazy {
+        combine(
+            remoteSettings.getRemoteSettings(lifecycleScope).filterNotNull(),
+            accessibility.enabled
+        ) { remote, overlay ->
+            remote is SettingsState.Available && remote.mainEnabled && overlay
+        }
     }
 
     /**
      *  Whether the current window is SystemUI & the window name matches [lockScreenText].
      *  If [SettingsRepository.lockscreenOverlayEnhanced] is not enabled, this will always emit true.
      */
-    private val accessibilityWindowIsLockscreen = combine(
-        settings.lockscreenOverlayEnhanced.asFlow(),
-        accessibilityWindowName,
-        accessibilityWindowPackage,
-        systemUiPackage,
-        lockScreenText
-    ) { enhanced, windowName, windowPackage, systemui, lockscreen ->
-        if(!enhanced) return@combine true
-        windowPackage == systemui && windowName == lockscreen
+    private val accessibilityWindowIsLockscreen by lazy {
+        combine(
+            settings.lockscreenOverlayEnhanced.asFlow(),
+            accessibilityWindowName,
+            accessibilityWindowPackage,
+            systemUiPackage,
+            lockScreenText
+        ) { enhanced, windowName, windowPackage, systemui, lockscreen ->
+            if(!enhanced) return@combine true
+            windowPackage == systemui && windowName == lockscreen
+        }
     }
 
     private val overlayState by lazy {
@@ -159,8 +175,9 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
     private val messageHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
             super.handleMessage(msg)
+            val state = msg.obj as? OverlayState ?: return
             whenCreated {
-                lockscreenOverlayState.emit(msg.obj as OverlayState)
+                lockscreenOverlayState.emit(state)
             }
         }
     }
@@ -189,6 +206,7 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
         }
         MESSAGE_HANDLER = messageHandler
         setupLockscreenState()
+        setupOverlayView()
     }
 
     override fun onDestroy() {
@@ -347,8 +365,11 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
         layoutParams.y = yPos
         try {
             windowManager.addView(current.binding.root, layoutParams)
-        }catch (e: IllegalStateException){
+        } catch (e: IllegalStateException) {
             //Already added
+        } catch (e: WindowManager.BadTokenException) {
+            //Window token is no longer valid (e.g. service disconnecting)
+            return@withLock
         }
         if(icon is AnimatedVectorDrawable){
             icon.start()
@@ -358,8 +379,10 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
             is OverlayState.IconOnly -> state.onClick
             else -> null
         }
+        clickJob?.cancel()
+        clickJob = null
         if(onClick != null) {
-            whenCreated {
+            clickJob = whenCreated {
                 current.binding.root.onClicked().collect {
                     onClick()
                 }
@@ -383,6 +406,8 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
     }
 
     private fun detachViewLocked() {
+        clickJob?.cancel()
+        clickJob = null
         val binding = currentBinding ?: return
         try {
             windowManager.removeViewImmediate(binding.binding.root)
@@ -417,12 +442,6 @@ class LockscreenOverlayAccessibilityService : LifecycleAccessibilityService() {
             }
         }
     }
-
-    init {
-        setupOverlayView()
-    }
-
-
 
     private fun OverlayState.isValid(): Boolean {
         if(this !is OverlayState.Shown) return true

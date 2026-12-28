@@ -7,9 +7,10 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Date;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,8 +45,7 @@ public final class AstreaCacheBridge {
   }
 
   private static final int MAX_MEMORY_LOGS = 500;
-  private static final List<String> memoryLogs =
-      Collections.synchronizedList(new ArrayList<>());
+  private static final Deque<String> memoryLogs = new ArrayDeque<>(MAX_MEMORY_LOGS);
   private static final ExecutorService logWriterExecutor =
       Executors.newSingleThreadExecutor(
           r -> {
@@ -117,10 +117,10 @@ public final class AstreaCacheBridge {
     String timestamp = DATE_FORMAT.get().format(new Date());
     String line = String.format(Locale.US, "%s [%s] %s", timestamp, tag, message);
     synchronized (memoryLogs) {
-      if (memoryLogs.size() >= MAX_MEMORY_LOGS) {
-        memoryLogs.remove(0);
+      while (memoryLogs.size() >= MAX_MEMORY_LOGS) {
+        memoryLogs.removeFirst();
       }
-      memoryLogs.add(line);
+      memoryLogs.addLast(line);
     }
     final File target = logFile;
     if (target != null) {
@@ -128,15 +128,17 @@ public final class AstreaCacheBridge {
           () -> {
             try {
               File parent = target.getParentFile();
-              if (parent != null && !parent.exists()) {
-                parent.mkdirs();
+              if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                // Best-effort directory creation; FileWriter below will fail if truly unwritable.
               }
               if (target.exists() && target.length() > 2 * 1024 * 1024) {
                 File backup = new File(target.getParentFile(), target.getName() + ".old");
-                if (backup.exists()) {
-                  backup.delete();
+                if (backup.exists() && !backup.delete()) {
+                  // Ignore failed backup deletion before rename attempt.
                 }
-                target.renameTo(backup);
+                if (!target.renameTo(backup)) {
+                  // Rotation failed; continue appending to the existing target file.
+                }
               }
               try (PrintWriter out = new PrintWriter(new FileWriter(target, true))) {
                 out.println(line);
@@ -162,8 +164,8 @@ public final class AstreaCacheBridge {
     if (target != null) {
       logWriterExecutor.execute(
           () -> {
-            if (target.exists()) {
-              target.delete();
+            if (target.exists() && !target.delete()) {
+              // Best-effort log file deletion.
             }
           });
     }

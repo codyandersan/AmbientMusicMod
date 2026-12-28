@@ -72,6 +72,7 @@ class UpdatesRepositoryImpl(
     companion object {
         private const val TAG = "UpdatesRepo"
         private val CACHE_TIMEOUT = Duration.ofHours(12).toMillis()
+        private val NEGATIVE_CACHE_TIMEOUT = Duration.ofMinutes(5).toMillis()
         private const val MIN_SUMMARY_AND_EDIT_CODE = 120L
     }
 
@@ -79,11 +80,13 @@ class UpdatesRepositoryImpl(
     private val updatesCacheDir = File(context.cacheDir, "updates")
     private val pamProvider = GitHubProvider.getGitHubProvider("NowPlaying")
     private val ammProvider = GitHubProvider.getGitHubProvider("AmbientMusicMod")
+    private val negativeCacheTimestamps = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val emptyReleasesSet = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     override val containerCheckUpdatesBus = MutableStateFlow(System.currentTimeMillis())
 
     override fun getUpdatesFolder(context: Context): File {
-        return File(context.externalCacheDir, "updates").apply {
+        return File(context.externalCacheDir ?: context.cacheDir, "updates").apply {
             mkdirs()
         }
     }
@@ -162,12 +165,34 @@ class UpdatesRepositoryImpl(
     ): UpdateState {
         val cachedRelease = if(ignoreCache) null else getUpdateCache(repositoryKey)
         var errorReason: String? = null
+        var benignEmpty = false
         val remoteRelease = cachedRelease ?: run {
+            val now = System.currentTimeMillis()
+            val lastNeg = negativeCacheTimestamps[repositoryKey]
+            if (!ignoreCache && lastNeg != null && now - lastNeg < NEGATIVE_CACHE_TIMEOUT) {
+                benignEmpty = emptyReleasesSet.contains(repositoryKey)
+                if (!benignEmpty) {
+                    errorReason = "Recently failed to reach ${BuildConfig.GITHUB_OWNER}/$repoName releases"
+                }
+                return@run null
+            }
             val res = provider.fetchCurrentReleaseResult(repoName)
-            res.getOrNull()?.also {
-                it.cacheRelease(repositoryKey)
-            } ?: run {
-                errorReason = res.exceptionOrNull()?.message ?: "No releases found in ${BuildConfig.GITHUB_OWNER}/$repoName"
+            if (res.isSuccess) {
+                val release = res.getOrNull()
+                if (release != null) {
+                    negativeCacheTimestamps.remove(repositoryKey)
+                    emptyReleasesSet.remove(repositoryKey)
+                    release.cacheRelease(repositoryKey)
+                } else {
+                    negativeCacheTimestamps[repositoryKey] = now
+                    emptyReleasesSet.add(repositoryKey)
+                    benignEmpty = true
+                }
+                release
+            } else {
+                negativeCacheTimestamps[repositoryKey] = now
+                emptyReleasesSet.remove(repositoryKey)
+                errorReason = res.exceptionOrNull()?.message ?: "Could not fetch releases from ${BuildConfig.GITHUB_OWNER}/$repoName"
                 null
             }
         }
@@ -185,12 +210,17 @@ class UpdatesRepositoryImpl(
             localVersion == null && remoteRelease != null && remoteVersion != null -> {
                 UpdateState.NotInstalled(remoteVersion, remoteRelease)
             }
-            localVersion != null && localVersionCode != null && remoteVersion != null -> {
+            localVersion != null && localVersionCode != null && (remoteVersion != null || benignEmpty) -> {
                 UpdateState.UpToDate(localVersion, localVersionCode)
             }
             remoteVersion == null && localVersion != null -> {
                 UpdateState.FailedToFetchUpdate(
                     errorReason ?: "Installed v$localVersion (no remote release found on ${BuildConfig.GITHUB_OWNER}/$repoName)"
+                )
+            }
+            benignEmpty -> {
+                UpdateState.FailedToFetchInitial(
+                    "No releases published yet in ${BuildConfig.GITHUB_OWNER}/$repoName"
                 )
             }
             else -> UpdateState.FailedToFetchInitial(
@@ -208,7 +238,7 @@ class UpdatesRepositoryImpl(
         return cleanLocal == cleanRemote
     }
 
-    private fun GitHubProvider.fetchCurrentReleaseResult(repoName: String): Result<GitHubRelease> {
+    private fun GitHubProvider.fetchCurrentReleaseResult(repoName: String): Result<GitHubRelease?> {
         return try {
             val response = getReleases().execute()
             if (!response.isSuccessful) {
@@ -217,14 +247,18 @@ class UpdatesRepositoryImpl(
                 return Result.failure(IOException(msg))
             }
             val releases = response.body()
-            val first = releases?.firstOrNull()
-            if (first == null) {
-                val msg = "No releases published in ${BuildConfig.GITHUB_OWNER}/$repoName"
-                downloadLogRepository?.logWarn(TAG, msg)
-                Result.failure(IOException(msg))
-            } else {
-                Result.success(first)
+            if (releases.isNullOrEmpty()) {
+                return Result.success(null)
             }
+            val firstWithApk = releases.firstOrNull { release ->
+                release.assets?.any { asset ->
+                    val name = asset.fileName
+                    val contentType = asset.contentType?.lowercase()
+                    name?.endsWith(".apk", ignoreCase = true) == true ||
+                        contentType == "application/vnd.android.package-archive"
+                } == true
+            }
+            Result.success(firstWithApk)
         } catch (e: Exception) {
             val msg = "${e.javaClass.simpleName}: ${e.message}"
             downloadLogRepository?.logError(TAG, "Failed fetching releases for $repoName: $msg", e)
@@ -249,10 +283,14 @@ class UpdatesRepositoryImpl(
     }
 
     private fun GitHubRelease.cacheRelease(repository: String) {
-        updatesCacheDir.mkdirs()
-        val file = File(updatesCacheDir, "${repository}_${BuildConfig.VERSION_CODE}")
-        val cachedRelease = gson.toJson(CachedGitHubRelease(System.currentTimeMillis(), this))
-        file.writeText(cachedRelease)
+        try {
+            updatesCacheDir.mkdirs()
+            val file = File(updatesCacheDir, "${repository}_${BuildConfig.VERSION_CODE}")
+            val cachedRelease = gson.toJson(CachedGitHubRelease(System.currentTimeMillis(), this))
+            file.writeText(cachedRelease)
+        } catch (e: Exception) {
+            downloadLogRepository?.logWarn(TAG, "Failed to cache release for $repository: ${e.message}")
+        }
     }
 
 }

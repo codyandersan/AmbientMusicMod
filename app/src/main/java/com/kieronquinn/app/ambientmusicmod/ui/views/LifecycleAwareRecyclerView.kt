@@ -7,7 +7,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.kieronquinn.app.ambientmusicmod.ui.views.LifecycleAwareRecyclerView.Adapter
 import com.kieronquinn.app.ambientmusicmod.ui.views.LifecycleAwareRecyclerView.ViewHolder
@@ -75,19 +74,12 @@ class LifecycleAwareRecyclerView : RecyclerView {
         }
 
         private fun getCreatedViewHolders(): List<ViewHolder> {
-            val layoutManager = recyclerView.layoutManager
-            val firstItem = when(layoutManager){
-                is LinearLayoutManager -> layoutManager.findFirstVisibleItemPosition()
-                else -> throw Exception("Unsupported LayoutManager type")
-            }
-            val lastItem = when(layoutManager){
-                is LinearLayoutManager -> layoutManager.findLastVisibleItemPosition()
-                else -> throw Exception("Unsupported LayoutManager type")
-            }
             val viewHolders = ArrayList<ViewHolder>()
-            for(i in firstItem until lastItem){
-                if(!recyclerView.isAttachedToWindow) continue
-                viewHolders.add(recyclerView.getChildViewHolder(recyclerView.getChildAt(i)) as ViewHolder)
+            for (i in 0 until recyclerView.childCount) {
+                val child = recyclerView.getChildAt(i) ?: continue
+                (recyclerView.getChildViewHolder(child) as? ViewHolder)?.let {
+                    viewHolders.add(it)
+                }
             }
             return viewHolders
         }
@@ -119,19 +111,12 @@ class LifecycleAwareRecyclerView : RecyclerView {
         }
 
         private fun getCreatedViewHolders(): List<ViewHolder> {
-            val layoutManager = recyclerView.layoutManager
-            val firstItem = when(layoutManager){
-                is LinearLayoutManager -> layoutManager.findFirstVisibleItemPosition()
-                else -> throw Exception("Unsupported LayoutManager type")
-            }
-            val lastItem = when(layoutManager){
-                is LinearLayoutManager -> layoutManager.findLastVisibleItemPosition()
-                else -> throw Exception("Unsupported LayoutManager type")
-            }
             val viewHolders = ArrayList<ViewHolder>()
-            for(i in firstItem until lastItem){
-                if(!recyclerView.isAttachedToWindow) continue
-                viewHolders.add(recyclerView.getChildViewHolder(recyclerView.getChildAt(i)) as ViewHolder)
+            for (i in 0 until recyclerView.childCount) {
+                val child = recyclerView.getChildAt(i) ?: continue
+                (recyclerView.getChildViewHolder(child) as? ViewHolder)?.let {
+                    viewHolders.add(it)
+                }
             }
             return viewHolders
         }

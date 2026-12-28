@@ -108,11 +108,13 @@ class DiagnosticsRunner(private val context: Context, private val log: (String) 
             "raw.githubusercontent.com" to (if (isArmv7) POINTER_URL_ARMV7 else POINTER_URL),
             "storage.googleapis.com" to "https://storage.googleapis.com/music-iq-db/static/tree_core_shard"
         ).forEach { (host, url) ->
+            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it != false }) return@withContext
             try {
                 val t = SystemClock.elapsedRealtime()
                 val addrs = InetAddress.getAllByName(host).joinToString { it.hostAddress ?: "?" }
                 log("DNS $host OK (${SystemClock.elapsedRealtime() - t}ms): $addrs")
             } catch (e: Exception) { log("DNS $host FAILED: ${describe(e)}") }
+            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it != false }) return@withContext
             try {
                 val t = SystemClock.elapsedRealtime()
                 val c = open(url, mapOf("Range" to "bytes=0-0"))
@@ -172,6 +174,7 @@ class DiagnosticsRunner(private val context: Context, private val log: (String) 
         prefs.getString(KEY_LAST_WORKING, null)?.let { candidates["last known working"] = it }
         candidates["built-in default"] = if (isArmv7) BuildConfig.DEFAULT_MANIFEST else BuildConfig.DEFAULT_MANIFEST_V3
         for ((label, flag) in candidates) {
+            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it != false }) return null
             log("Trying $label: $flag")
             if (fetchManifest(flag) != null) {
                 prefs.edit().putString(KEY_LAST_WORKING, flag).apply()

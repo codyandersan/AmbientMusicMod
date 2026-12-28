@@ -72,7 +72,7 @@ class ApiRepositoryImpl(private val context: Context) : ApiRepository {
         } catch (e: PackageManager.NameNotFoundException) {
             return null
         }
-        return info.metaData.getInt(API_VERSION_TAG).also {
+        return info.metaData?.getInt(API_VERSION_TAG)?.also {
             remoteApiVersion = it
         }
     }

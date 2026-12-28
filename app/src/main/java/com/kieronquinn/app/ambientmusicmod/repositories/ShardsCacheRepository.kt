@@ -22,17 +22,22 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedInputStream
@@ -50,6 +55,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -178,6 +184,7 @@ class ShardsCacheRepositoryImpl(
         private const val INITIAL_BACKOFF_MS = 1_500L
         private const val STUCK_THRESHOLD_MS = 90_000L // 90 seconds without a single byte
         private const val BUFFER_SIZE = 32 * 1024
+        private const val MANIFEST_KEY_FILE = "active_manifest.key"
     }
 
     private val cacheRoot = File(context.filesDir, CACHE_DIR_NAME)
@@ -199,6 +206,9 @@ class ShardsCacheRepositoryImpl(
         _downloadState.asStateFlow()
 
     private val isDownloading = AtomicBoolean(false)
+    private val downloadGeneration = AtomicLong(0L)
+    private val cacheMutex = Mutex()
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
     @Volatile private var activeDownloadJob: Job? = null
     @Volatile private var lastCacheMissTriggerMs: Long = 0L
     private val cacheMissCooldownMs = 60_000L
@@ -210,7 +220,14 @@ class ShardsCacheRepositoryImpl(
     }
 
     override fun getCacheRootDir(): File = cacheRoot.also {
-        if (!it.exists()) it.mkdirs()
+        ensureCacheDirs()
+    }
+
+    private fun ensureCacheDirs() {
+        if (!cacheRoot.exists()) cacheRoot.mkdirs()
+        if (!completedDir.exists()) completedDir.mkdirs()
+        if (!partialDir.exists()) partialDir.mkdirs()
+        if (!metaDir.exists()) metaDir.mkdirs()
     }
 
     /**
@@ -261,10 +278,19 @@ class ShardsCacheRepositoryImpl(
         val fileName = getCanonicalFileNameForUrl(url)
         val etagFile = File(metaDir, "$fileName.etag")
         if (etagFile.exists()) {
-            val stored = etagFile.readText().trim()
-            if (stored.isNotEmpty()) return stored
+            val stored = try {
+                etagFile.readText().trim()
+            } catch (_: Exception) {
+                ""
+            }
+            if (stored.isNotEmpty() && isStrongETag(stored)) return stored
         }
         return "\"${file.length()}-${file.lastModified()}\""
+    }
+
+    private fun isStrongETag(etag: String): Boolean {
+        val trimmed = etag.trim()
+        return trimmed.isNotEmpty() && !trimmed.startsWith("W/", ignoreCase = true)
     }
 
     override fun getCompletedCacheFile(url: String): File? {
@@ -287,13 +313,20 @@ class ShardsCacheRepositoryImpl(
         if (now - lastCacheMissTriggerMs < cacheMissCooldownMs) {
             return true
         }
-        lastCacheMissTriggerMs = now
         downloadLogRepository.logInfo(
             TAG,
             "Astrea cache miss for pack URL: $url (headers=$requestHeaders). Triggering AMM background downloader."
         )
-        startForegroundDownload(force = false)
-        return true
+        val started = ShardsDownloadForegroundService.start(context, force = false)
+        if (started) {
+            lastCacheMissTriggerMs = now
+        } else {
+            downloadLogRepository.logWarn(
+                TAG,
+                "ShardsDownloadForegroundService.start() returned false; not burning cooldown."
+            )
+        }
+        return started
     }
 
     override fun onAstreaRequestEvent(
@@ -331,35 +364,102 @@ class ShardsCacheRepositoryImpl(
                     .url(manifestHttpsUrl)
                     .header("Accept", "application/json")
                     .build()
-                httpClient.newCall(req).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        val err = IOException("HTTP ${response.code} ${response.message} fetching manifest $manifestHttpsUrl")
-                        downloadLogRepository.logError(TAG, "Manifest fetch failed", err)
-                        return@withContext Result.failure(err)
-                    }
-                    val bodyStr = response.body?.string()
-                        ?: return@withContext Result.failure(IOException("Empty manifest body from $manifestHttpsUrl"))
-                    val parsed = SuperpacksManifest.parse(bodyStr, gson)
-                    // Cache pack sizes in memory and on disk for Astrea lookup verification
-                    parsed.packs.forEach { pack ->
-                        pack.primaryDownloadUrl?.let { u ->
-                            knownPackSizesByUrl[u] = pack.size
-                            knownPackNamesByUrl[u] = pack.name
-                            val canonicalName = getCanonicalFileNameForUrl(u)
-                            writeExpectedSizeMeta(canonicalName, pack.size)
+                val call = httpClient.newCall(req)
+                activeCalls.add(call)
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            val err = IOException("HTTP ${response.code} ${response.message} fetching manifest $manifestHttpsUrl")
+                            downloadLogRepository.logError(TAG, "Manifest fetch failed", err)
+                            return@withContext Result.failure(err)
                         }
+                        val bodyStr = response.body?.string()
+                            ?: return@withContext Result.failure(IOException("Empty manifest body from $manifestHttpsUrl"))
+                        val parsed = SuperpacksManifest.parse(bodyStr, gson)
+                        val manifestKey = "$rawIndexValue|$manifestHttpsUrl"
+                        pruneStalePacksIfManifestChanged(manifestKey, parsed)
+                        // Cache pack sizes in memory and on disk for Astrea lookup verification
+                        parsed.packs.forEach { pack ->
+                            pack.primaryDownloadUrl?.let { u ->
+                                knownPackSizesByUrl[u] = pack.size
+                                knownPackNamesByUrl[u] = pack.name
+                                val canonicalName = getCanonicalFileNameForUrl(u)
+                                writeExpectedSizeMeta(canonicalName, pack.size)
+                            }
+                        }
+                        downloadLogRepository.logInfo(
+                            TAG,
+                            "Parsed manifest ($manifestHttpsUrl): ${parsed.packs.size} total packs"
+                        )
+                        Result.success(Pair(manifestHttpsUrl, parsed))
                     }
-                    downloadLogRepository.logInfo(
-                        TAG,
-                        "Parsed manifest ($manifestHttpsUrl): ${parsed.packs.size} total packs"
-                    )
-                    Result.success(Pair(manifestHttpsUrl, parsed))
+                } finally {
+                    activeCalls.remove(call)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 downloadLogRepository.logError(TAG, "Exception fetching/parsing manifest $manifestHttpsUrl", e)
                 Result.failure(e)
             }
         }
+
+    private suspend fun pruneStalePacksIfManifestChanged(
+        newManifestKey: String,
+        manifest: SuperpacksManifest
+    ) = cacheMutex.withLock {
+        ensureCacheDirs()
+        val keyFile = File(metaDir, MANIFEST_KEY_FILE)
+        val previousKey = try {
+            if (keyFile.exists()) keyFile.readText().trim() else ""
+        } catch (_: Exception) {
+            ""
+        }
+        if (previousKey == newManifestKey) return@withLock
+
+        val validNames = HashSet<String>()
+        manifest.packs.forEach { pack ->
+            pack.candidateFileNames().forEach { validNames.add(it) }
+            pack.primaryDownloadUrl?.let { validNames.add(getCanonicalFileNameForUrl(it)) }
+        }
+        if (validNames.contains("tree_core_shard")) {
+            validNames.add("matcher_tah.leveldb")
+        }
+
+        var pruned = 0
+        if (previousKey.isNotEmpty()) {
+            completedDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name !in validNames) {
+                    if (f.delete()) pruned++
+                }
+            }
+            partialDir.listFiles()?.forEach { f ->
+                val base = f.name.removeSuffix(".part").removeSuffix(".import")
+                if (f.isFile && base !in validNames) {
+                    if (f.delete()) pruned++
+                }
+            }
+            metaDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name != MANIFEST_KEY_FILE) {
+                    val base = f.name.removeSuffix(".etag").removeSuffix(".size")
+                    if (base !in validNames) {
+                        if (f.delete()) pruned++
+                    }
+                }
+            }
+            knownPackSizesByUrl.clear()
+            knownPackNamesByUrl.clear()
+            downloadLogRepository.logInfo(
+                TAG,
+                "Manifest changed ($previousKey -> $newManifestKey); pruned $pruned stale cache file(s)."
+            )
+        }
+        try {
+            keyFile.writeText(newManifestKey)
+        } catch (e: Exception) {
+            downloadLogRepository.logWarn(TAG, "Failed to persist manifest key: ${e.message}")
+        }
+    }
 
     override suspend fun getRequiredPacksForSelectedCountries(): Result<ShardsCacheRepository.RequiredPacksPlan> =
         withContext(Dispatchers.IO) {
@@ -430,21 +530,39 @@ class ShardsCacheRepositoryImpl(
     }
 
     override fun cancelActiveDownload() {
+        downloadGeneration.incrementAndGet()
         activeDownloadJob?.cancel()
+        activeDownloadJob = null
+        activeCalls.forEach { call ->
+            try {
+                call.cancel()
+            } catch (_: Exception) {
+            }
+        }
+        activeCalls.clear()
         isDownloading.set(false)
         _downloadState.value = ShardsCacheRepository.DatabaseDownloadState.Idle
         downloadLogRepository.logInfo(TAG, "Active download cancelled by user")
     }
 
     override suspend fun clearCache(): Boolean = withContext(Dispatchers.IO) {
+        val previousJob = activeDownloadJob
         cancelActiveDownload()
-        var ok = true
-        completedDir.listFiles()?.forEach { if (!it.delete()) ok = false }
-        partialDir.listFiles()?.forEach { if (!it.delete()) ok = false }
-        metaDir.listFiles()?.forEach { if (!it.delete()) ok = false }
-        _downloadState.value = ShardsCacheRepository.DatabaseDownloadState.Idle
-        downloadLogRepository.logInfo(TAG, "Cleared local Astrea shard cache (success=$ok)")
-        ok
+        try {
+            previousJob?.join()
+        } catch (_: Exception) {
+        }
+        cacheMutex.withLock {
+            var ok = true
+            completedDir.listFiles()?.forEach { if (!it.delete()) ok = false }
+            partialDir.listFiles()?.forEach { if (!it.delete()) ok = false }
+            metaDir.listFiles()?.forEach { if (!it.delete()) ok = false }
+            knownPackSizesByUrl.clear()
+            knownPackNamesByUrl.clear()
+            _downloadState.value = ShardsCacheRepository.DatabaseDownloadState.Idle
+            downloadLogRepository.logInfo(TAG, "Cleared local Astrea shard cache (success=$ok)")
+            ok
+        }
     }
 
     override suspend fun executeResumableDownload(
@@ -455,6 +573,7 @@ class ShardsCacheRepositoryImpl(
             downloadLogRepository.logInfo(TAG, "Download already in progress; ignoring duplicate start")
             return@withContext
         }
+        val myGeneration = downloadGeneration.incrementAndGet()
 
         val startTimeMs = SystemClock.elapsedRealtime()
         try {
@@ -534,8 +653,8 @@ class ShardsCacheRepositoryImpl(
             }
 
             val lastByteTimestamp = AtomicLong(SystemClock.elapsedRealtime())
-            val currentPackLabel = AtomicStateLabel(plan.missingPacks.first().name)
-            val firstFailure = AtomicReferenceCompat<Throwable?>(null)
+            val currentPackLabel = AtomicReference(plan.missingPacks.first().name)
+            val firstFailure = AtomicReference<Throwable?>(null)
 
             val semaphore = Semaphore(MAX_PARALLEL_DOWNLOADS)
             val speedSampleStartBytes = bytesDoneCounter.get()
@@ -671,7 +790,10 @@ class ShardsCacheRepositoryImpl(
             _downloadState.value = failedState
             onNotificationUpdate(failedState)
         } finally {
-            isDownloading.set(false)
+            if (downloadGeneration.get() == myGeneration) {
+                activeDownloadJob = null
+                isDownloading.set(false)
+            }
         }
     }
 
@@ -686,6 +808,7 @@ class ShardsCacheRepositoryImpl(
         val url = pack.primaryDownloadUrl
             ?: return Result.failure(IllegalArgumentException("Pack ${pack.name} has no download URL"))
         val canonicalFileName = getCanonicalFileNameForUrl(url)
+        ensureCacheDirs()
         val finalFile = File(completedDir, canonicalFileName)
         val partFile = File(partialDir, "$canonicalFileName.part")
         val etagMetaFile = File(metaDir, "$canonicalFileName.etag")
@@ -720,8 +843,12 @@ class ShardsCacheRepositoryImpl(
                 if (existingBytes > 0L) {
                     reqBuilder.header("Range", "bytes=$existingBytes-")
                     if (etagMetaFile.exists()) {
-                        val savedEtag = etagMetaFile.readText().trim()
-                        if (savedEtag.isNotEmpty()) {
+                        val savedEtag = try {
+                            etagMetaFile.readText().trim()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        if (savedEtag.isNotEmpty() && isStrongETag(savedEtag)) {
                             reqBuilder.header("If-Range", savedEtag)
                         }
                     }
@@ -732,54 +859,110 @@ class ShardsCacheRepositoryImpl(
                     "Downloading pack '${pack.name}' (attempt $attempt/$MAX_RETRIES_PER_PACK, resumeOffset=$existingBytes/${pack.size}) from $url"
                 )
 
-                httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                    val code = response.code
-                    if (code == 416) {
-                        // Range not satisfiable - reset .part file and retry
-                        val resetOffset = partFile.length()
-                        partFile.delete()
-                        if (resetOffset > 0) onBytesRead(-resetOffset)
-                        throw IOException("HTTP 416 Range Not Satisfiable for ${pack.name}; reset partial file")
-                    }
-                    if (code != 200 && code != 206) {
-                        throw IOException("HTTP $code ${response.message} for ${pack.name}")
-                    }
-
-                    response.header("ETag")?.let { etag ->
-                        if (etag.isNotBlank()) {
-                            etagMetaFile.writeText(etag.trim())
+                val call = httpClient.newCall(reqBuilder.build())
+                activeCalls.add(call)
+                try {
+                    call.execute().use { response ->
+                        val code = response.code
+                        if (code == 416) {
+                            // Range not satisfiable - reset .part file and retry
+                            val resetOffset = partFile.length()
+                            partFile.delete()
+                            etagMetaFile.delete()
+                            if (resetOffset > 0) onBytesRead(-resetOffset)
+                            throw IOException("HTTP 416 Range Not Satisfiable for ${pack.name}; reset partial file")
                         }
-                    }
-
-                    val appendMode = (code == 206 && existingBytes > 0L)
-                    if (!appendMode && existingBytes > 0L) {
-                        // Server ignored Range and sent 200 OK full content; rewind progress counter
-                        onBytesRead(-existingBytes)
-                        partFile.delete()
-                    }
-
-                    val body = response.body
-                        ?: throw IOException("Empty response body for ${pack.name}")
-
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        if (appendMode) {
-                            raf.seek(existingBytes)
-                        } else {
-                            raf.setLength(0L)
-                            raf.seek(0L)
+                        if (code != 200 && code != 206) {
+                            throw IOException("HTTP $code ${response.message} for ${pack.name}")
                         }
-                        val stream = body.byteStream()
-                        val buffer = ByteArray(BUFFER_SIZE)
-                        while (true) {
-                            val read = stream.read(buffer)
-                            if (read == -1) break
-                            if (read > 0) {
-                                raf.write(buffer, 0, read)
-                                onBytesRead(read.toLong())
+
+                        var appendMode = (code == 206 && existingBytes > 0L)
+                        if (code == 206) {
+                            val contentRange = response.header("Content-Range")
+                            val rangeMatch = contentRange?.let {
+                                Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE).matchEntire(it.trim())
+                            }
+                            if (rangeMatch == null) {
+                                if (existingBytes > 0L) {
+                                    onBytesRead(-existingBytes)
+                                    partFile.delete()
+                                    etagMetaFile.delete()
+                                }
+                                throw IOException("Invalid or missing Content-Range '$contentRange' on HTTP 206 for ${pack.name}")
+                            }
+                            val rangeStart = rangeMatch.groupValues[1].toLongOrNull() ?: -1L
+                            val totalStr = rangeMatch.groupValues[3]
+                            val rangeTotal = if (totalStr != "*") totalStr.toLongOrNull() else null
+                            if (rangeTotal != null && rangeTotal != pack.size) {
+                                if (existingBytes > 0L) {
+                                    onBytesRead(-existingBytes)
+                                    partFile.delete()
+                                    etagMetaFile.delete()
+                                }
+                                throw IOException("Content-Range total $rangeTotal != expected ${pack.size} for ${pack.name}")
+                            }
+                            if (appendMode && rangeStart != existingBytes) {
+                                onBytesRead(-existingBytes)
+                                partFile.delete()
+                                etagMetaFile.delete()
+                                throw IOException("Content-Range start $rangeStart != resumeOffset $existingBytes for ${pack.name}")
+                            }
+                            if (!appendMode && rangeStart != 0L) {
+                                throw IOException("Unexpected Content-Range start $rangeStart (expected 0) for ${pack.name}")
                             }
                         }
-                        raf.fd.sync()
+
+                        val responseEtag = response.header("ETag")?.trim()
+                        if (!responseEtag.isNullOrEmpty() && isStrongETag(responseEtag)) {
+                            metaDir.mkdirs()
+                            try {
+                                etagMetaFile.writeText(responseEtag)
+                            } catch (_: Exception) {
+                            }
+                        } else if (code == 200) {
+                            etagMetaFile.delete()
+                        }
+
+                        if (!appendMode && existingBytes > 0L) {
+                            // Server ignored Range and sent 200 OK full content; rewind progress counter
+                            onBytesRead(-existingBytes)
+                            partFile.delete()
+                        }
+
+                        val body = response.body
+                            ?: throw IOException("Empty response body for ${pack.name}")
+
+                        partialDir.mkdirs()
+                        RandomAccessFile(partFile, "rw").use { raf ->
+                            var writtenBytes = if (appendMode) existingBytes else 0L
+                            if (appendMode) {
+                                raf.seek(existingBytes)
+                            } else {
+                                raf.setLength(0L)
+                                raf.seek(0L)
+                            }
+                            val stream = body.byteStream()
+                            val buffer = ByteArray(BUFFER_SIZE)
+                            while (true) {
+                                kotlin.coroutines.coroutineContext.ensureActive()
+                                val read = stream.read(buffer)
+                                if (read == -1) break
+                                if (read > 0) {
+                                    if (writtenBytes + read > pack.size) {
+                                        throw IOException(
+                                            "Response exceeded expected pack size (${pack.size} bytes) for ${pack.name}"
+                                        )
+                                    }
+                                    raf.write(buffer, 0, read)
+                                    writtenBytes += read
+                                    onBytesRead(read.toLong())
+                                }
+                            }
+                            raf.fd.sync()
+                        }
                     }
+                } finally {
+                    activeCalls.remove(call)
                 }
 
                 // Exact-size verification
@@ -848,6 +1031,7 @@ class ShardsCacheRepositoryImpl(
 
     private fun writeExpectedSizeMeta(canonicalName: String, size: Long) {
         try {
+            metaDir.mkdirs()
             File(metaDir, "$canonicalName.size").writeText(size.toString())
         } catch (_: Exception) {
         }
@@ -881,6 +1065,7 @@ class ShardsCacheRepositoryImpl(
         uri: Uri,
         isTreeUri: Boolean
     ): Flow<ShardsCacheRepository.ImportExportState> = flow {
+        ensureCacheDirs()
         emit(
             ShardsCacheRepository.ImportExportState.Progress(
                 currentFile = "manifest.json",
@@ -1021,16 +1206,30 @@ class ShardsCacheRepositoryImpl(
                                     )
                                     val tempImport = File(partialDir, "$canonicalName.import.part")
                                     val destFile = File(completedDir, canonicalName)
+                                    var extractedBytes = 0L
+                                    var exceededLimit = false
                                     FileOutputStream(tempImport).use { out ->
                                         val buf = ByteArray(BUFFER_SIZE)
                                         while (true) {
                                             val r = zis.read(buf)
                                             if (r == -1) break
-                                            if (r > 0) out.write(buf, 0, r)
+                                            if (r > 0) {
+                                                if (extractedBytes + r > matchedPack.size) {
+                                                    exceededLimit = true
+                                                    break
+                                                }
+                                                out.write(buf, 0, r)
+                                                extractedBytes += r
+                                            }
                                         }
                                         out.flush()
                                     }
-                                    if (tempImport.length() == matchedPack.size) {
+                                    if (exceededLimit) {
+                                        tempImport.delete()
+                                        warnings.add(
+                                            "ZIP entry $entryFileName exceeded expected size (${matchedPack.size} bytes); skipped"
+                                        )
+                                    } else if (tempImport.length() == matchedPack.size) {
                                         if (atomicPromotePartFile(tempImport, destFile, matchedPack)) {
                                             writeExpectedSizeMeta(canonicalName, matchedPack.size)
                                             importedCount++
@@ -1075,11 +1274,24 @@ class ShardsCacheRepositoryImpl(
                 val canonicalName = getCanonicalFileNameForUrl(matchedPack.primaryDownloadUrl ?: matchedPack.name)
                 val tempImport = File(partialDir, "$canonicalName.import.part")
                 val destFile = File(completedDir, canonicalName)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tempImport).use { output ->
-                        input.copyTo(output, BUFFER_SIZE)
-                        output.flush()
+                try {
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: throw IOException("Cannot open input stream for '$docName'")
+                    input.use { src ->
+                        FileOutputStream(tempImport).use { output ->
+                            src.copyTo(output, BUFFER_SIZE)
+                            output.flush()
+                        }
                     }
+                } catch (e: Exception) {
+                    tempImport.delete()
+                    downloadLogRepository.logError(TAG, "Single-file import failed for $docName", e)
+                    emit(
+                        ShardsCacheRepository.ImportExportState.Failed(
+                            errorMessage = "Failed to read '$docName': ${e.message}"
+                        )
+                    )
+                    return@flow
                 }
                 if (tempImport.length() != matchedPack.size) {
                     val actual = tempImport.length()
@@ -1132,6 +1344,13 @@ class ShardsCacheRepositoryImpl(
                 )
             )
         }
+    }.catch { e ->
+        downloadLogRepository.logError(TAG, "SAF import flow failed", e)
+        emit(
+            ShardsCacheRepository.ImportExportState.Failed(
+                errorMessage = "Import failed: ${e.javaClass.simpleName}: ${e.message}"
+            )
+        )
     }.flowOn(Dispatchers.IO)
 
     /**
@@ -1254,28 +1473,5 @@ class ShardsCacheRepositoryImpl(
     private fun formatBytes(bytes: Long): String {
         val mb = bytes / (1024.0 * 1024.0)
         return String.format(Locale.US, "%.1f MB", mb)
-    }
-
-    private class AtomicStateLabel(initial: String) {
-        @Volatile
-        private var value: String = initial
-        fun get(): String = value
-        fun set(v: String) {
-            value = v
-        }
-    }
-
-    private class AtomicReferenceCompat<T>(initial: T) {
-        @Volatile
-        private var value: T = initial
-        fun get(): T = value
-        @Synchronized
-        fun compareAndSet(expect: T, update: T): Boolean {
-            if (value == expect) {
-                value = update
-                return true
-            }
-            return false
-        }
     }
 }

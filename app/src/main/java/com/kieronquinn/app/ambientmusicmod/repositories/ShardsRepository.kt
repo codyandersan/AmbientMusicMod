@@ -193,7 +193,7 @@ class ShardsRepositoryImpl(
     override suspend fun isUpdateAvailable(clearCache: Boolean): Boolean = withContext(Dispatchers.IO) {
         val localShard = deviceConfigRepository.indexManifest.get().getUrlData()
         val remoteShard = getRemoteShards(clearCache).first().first
-        remoteShard != null && remoteShard.versionCode != localShard.first
+        remoteShard != null && remoteShard.versionCode > localShard.first
     }
 
     override suspend fun setManualManifestOverride(urlOrEmpty: String): Result<String> = withContext(Dispatchers.IO) {
@@ -247,15 +247,13 @@ class ShardsRepositoryImpl(
             appendPath(METHOD_COUNT_LINEAR)
             appendPath(type)
         }.build()
-        val cursor = contentResolver.safeQuery(
+        return@mapLatest contentResolver.safeQuery(
             uri, null, null, null, null
-        ) ?: return@mapLatest 0
-        val count = cursor.map {
-            it.getInt(0)
-        }.firstOrNull() ?: 0
-        count.also {
-            cursor.close()
-        }
+        )?.use { cursor ->
+            cursor.map {
+                it.getInt(0)
+            }.firstOrNull() ?: 0
+        } ?: 0
     }.flowOn(Dispatchers.IO)
 
     private val localShards = combine(
@@ -353,10 +351,11 @@ class ShardsRepositoryImpl(
 
         if (remoteManifest != null) {
             val urlData = remoteManifest.url.getUrlData()
+            val versionCode = remoteManifest.versionCode.toIntOrNull() ?: urlData.first
             emit(
                 Pair(
                     RemoteShardsState(
-                        versionCode = urlData.first,
+                        versionCode = versionCode,
                         date = urlData.second,
                         url = remoteManifest.url,
                         source = ManifestSource.REMOTE_POINTER,
@@ -406,17 +405,25 @@ class ShardsRepositoryImpl(
         ) { local, remotePair, manualUrl ->
             val remote = remotePair.first
             val fetchError = remotePair.second
-            val updateAvailable = remote != null && local.versionCode != remote.versionCode
+            val updateAvailable = remote != null && remote.versionCode > local.versionCode
+            val defaultHttpsV3 = ManifestUrlParser.extractHttpsUrl(BuildConfig.DEFAULT_MANIFEST_V3)
+            val defaultHttpsV1 = ManifestUrlParser.extractHttpsUrl(BuildConfig.DEFAULT_MANIFEST)
+            val activeUrl = if (manualUrl.isNotBlank()) {
+                ManifestUrlParser.extractHttpsUrl(manualUrl)
+            } else {
+                local.activeManifestHttpsUrl
+            }
             val resolvedSource = when {
                 manualUrl.isNotBlank() -> ManifestSource.MANUAL_OVERRIDE
-                remote != null -> remote.source
-                else -> ManifestSource.PINNED_DEFAULT
+                remote != null && ManifestUrlParser.extractHttpsUrl(remote.url) == activeUrl -> remote.source
+                activeUrl == defaultHttpsV3 || activeUrl == defaultHttpsV1 -> ManifestSource.PINNED_DEFAULT
+                else -> ManifestSource.NEWEST_KNOWN_WORKING
             }
             ShardsState(
                 local = local,
                 remote = remote,
                 updateAvailable = updateAvailable,
-                activeManifestUrl = local.activeManifestHttpsUrl,
+                activeManifestUrl = activeUrl,
                 manifestSource = resolvedSource,
                 remoteFetchError = fetchError
             )

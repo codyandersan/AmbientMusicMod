@@ -194,7 +194,7 @@ class BackupRestoreRepositoryImpl(
             }catch (e: JsonIOException) {
                 false
             }
-        }
+        } == true
         emit(BackupState.BackupComplete(if(success){
             BackupResult.SUCCESS
         } else {
@@ -206,25 +206,33 @@ class BackupRestoreRepositoryImpl(
         flow.emit(BackupState.LoadingHistory)
         val history = contentProvider.safeQuery(
             URI_HISTORY, null, null, null, null
-        )?.map {
-            HistoryItem.fromCursor(it)
+        )?.use { cursor ->
+            cursor.map {
+                HistoryItem.fromCursor(it)
+            }
         } ?: return null
         flow.emit(BackupState.LoadingFavourites)
         val favourites = contentProvider.safeQuery(
             URI_FAVOURITES, null, null, null, null
-        )?.map {
-            FavouritesItem.fromCursor(it)
+        )?.use { cursor ->
+            cursor.map {
+                FavouritesItem.fromCursor(it)
+            }
         } ?: return null
         flow.emit(BackupState.LoadingLinear)
         val linear = contentProvider.safeQuery(
             URI_LINEAR, null, null, null, null
-        )?.map {
-            LinearItem.fromCursor(it)
+        )?.use { cursor ->
+            cursor.map {
+                LinearItem.fromCursor(it)
+            }
         } ?: emptyList()
         val linearv3 = contentProvider.safeQuery(
             URI_LINEAR_V3, null, null, null, null
-        )?.map {
-            LinearItem.fromCursor(it)
+        )?.use { cursor ->
+            cursor.map {
+                LinearItem.fromCursor(it)
+            }
         } ?: emptyList()
         flow.emit(BackupState.LoadingSettings)
         val settings = loadSettingsBackup() ?: return null
@@ -242,6 +250,7 @@ class BackupRestoreRepositoryImpl(
         val file = createDocumentFile(uri)
         if(file == null || !file.canRead()) {
             emit(RestoreState.RestoreComplete(RestoreResult.FAILED_TO_OPEN))
+            return@flow
         }
         val backup = gson.contentProviderBackedReader(uri) {
             try {
@@ -261,47 +270,51 @@ class BackupRestoreRepositoryImpl(
         flow: FlowCollector<RestoreState>, backup: Backup, options: RestoreOptions
     ): RestoreResult {
         if(backup.version != Backup.VERSION) return RestoreResult.FAILED_VERSION_INCOMPATIBLE
-        if(options.clearHistory){
-            flow.emit(RestoreState.ClearingHistory)
-            contentProvider.delete(URI_HISTORY, null, null)
-        }
-        if(options.restoreHistory) {
-            val size = backup.history.size.toFloat()
-            backup.history.forEachIndexed { index, historyItem ->
-                val progress = ((index / size) * 100).roundToInt()
-                flow.emit(RestoreState.RestoringHistory(progress))
-                contentProvider.insert(URI_HISTORY, historyItem.toContentValues())
+        try {
+            if(options.clearHistory){
+                flow.emit(RestoreState.ClearingHistory)
+                contentProvider.delete(URI_HISTORY, null, null)
             }
-        }
-        if(options.clearFavourites) {
-            flow.emit(RestoreState.ClearingFavourites)
-            contentProvider.delete(URI_FAVOURITES, null, null)
-        }
-        if(options.restoreFavourites) {
-            val size = backup.favourites.size.toFloat()
-            backup.favourites.forEachIndexed { index, favouritesItem ->
-                val progress = ((index / size) * 100).roundToInt()
-                flow.emit(RestoreState.RestoringFavourites(progress))
-                contentProvider.insert(URI_FAVOURITES, favouritesItem.toContentValues())
+            if(options.restoreHistory && backup.history.isNotEmpty()) {
+                val size = backup.history.size.toFloat()
+                backup.history.forEachIndexed { index, historyItem ->
+                    val progress = ((index / size) * 100).roundToInt()
+                    flow.emit(RestoreState.RestoringHistory(progress))
+                    contentProvider.insert(URI_HISTORY, historyItem.toContentValues())
+                }
             }
-        }
-        if(options.clearLinear){
-            flow.emit(RestoreState.ClearingLinear)
-            contentProvider.delete(URI_LINEAR, null, null)
-            contentProvider.delete(URI_LINEAR_V3, null, null)
-        }
-        if(options.restoreLinear){
-            val size = (backup.linear.size + backup.linearv3.size).toFloat()
-            backup.linear.forEachIndexed { index, linearItem ->
-                val progress = ((index / size) * 100).roundToInt()
-                flow.emit(RestoreState.RestoringLinear(progress))
-                contentProvider.insert(URI_LINEAR, linearItem.toContentValues())
+            if(options.clearFavourites) {
+                flow.emit(RestoreState.ClearingFavourites)
+                contentProvider.delete(URI_FAVOURITES, null, null)
             }
-            backup.linearv3.forEachIndexed { index, linearItem ->
-                val progress = (((backup.linear.size + index) / size) * 100).roundToInt()
-                flow.emit(RestoreState.RestoringLinear(progress))
-                contentProvider.insert(URI_LINEAR_V3, linearItem.toContentValues())
+            if(options.restoreFavourites && backup.favourites.isNotEmpty()) {
+                val size = backup.favourites.size.toFloat()
+                backup.favourites.forEachIndexed { index, favouritesItem ->
+                    val progress = ((index / size) * 100).roundToInt()
+                    flow.emit(RestoreState.RestoringFavourites(progress))
+                    contentProvider.insert(URI_FAVOURITES, favouritesItem.toContentValues())
+                }
             }
+            if(options.clearLinear){
+                flow.emit(RestoreState.ClearingLinear)
+                contentProvider.delete(URI_LINEAR, null, null)
+                contentProvider.delete(URI_LINEAR_V3, null, null)
+            }
+            if(options.restoreLinear && (backup.linear.isNotEmpty() || backup.linearv3.isNotEmpty())){
+                val size = (backup.linear.size + backup.linearv3.size).toFloat()
+                backup.linear.forEachIndexed { index, linearItem ->
+                    val progress = ((index / size) * 100).roundToInt()
+                    flow.emit(RestoreState.RestoringLinear(progress))
+                    contentProvider.insert(URI_LINEAR, linearItem.toContentValues())
+                }
+                backup.linearv3.forEachIndexed { index, linearItem ->
+                    val progress = (((backup.linear.size + index) / size) * 100).roundToInt()
+                    flow.emit(RestoreState.RestoringLinear(progress))
+                    contentProvider.insert(URI_LINEAR_V3, linearItem.toContentValues())
+                }
+            }
+        } catch (e: Exception) {
+            return RestoreResult.FAILED_TO_READ
         }
         flow.emit(RestoreState.RestoringSettings)
         if(options.restoreSettings){
@@ -394,33 +407,41 @@ class BackupRestoreRepositoryImpl(
         setting.set(this)
     }
 
-    private fun <T> Gson.contentProviderBackedWriter(uri: Uri, block: (JsonWriter) -> T): T {
-        return contentProvider.openOutputStream(uri).use { raw ->
-            val gzippedOutput = GZIPOutputStream(raw).use { stream ->
-                val result = OutputStreamWriter(stream).use {
-                    val result = block(newJsonWriter(it))
-                    it.flush()
+    private fun <T> Gson.contentProviderBackedWriter(uri: Uri, block: (JsonWriter) -> T): T? {
+        return try {
+            val raw = contentProvider.openOutputStream(uri) ?: return null
+            raw.use { out ->
+                val gzippedOutput = GZIPOutputStream(out).use { stream ->
+                    val result = OutputStreamWriter(stream).use {
+                        val res = block(newJsonWriter(it))
+                        it.flush()
+                        res
+                    }
+                    stream.flush()
                     result
                 }
-                stream.flush()
-                result
+                out.flush()
+                gzippedOutput
             }
-            raw?.flush()
-            gzippedOutput
+        } catch (e: Exception) {
+            null
         }
     }
 
     private fun <T> Gson.contentProviderBackedReader(uri: Uri, block: (JsonReader) -> T): T? {
-        return contentProvider.openInputStream(uri).use { raw ->
-            try {
-                GZIPInputStream(raw).use { stream ->
+        return try {
+            val raw = contentProvider.openInputStream(uri) ?: return null
+            raw.use { input ->
+                GZIPInputStream(input).use { stream ->
                     InputStreamReader(stream).use {
                         block(newJsonReader(it))
                     }
                 }
-            }catch (e: ZipException){
-                null
             }
+        } catch (e: ZipException) {
+            null
+        } catch (e: Exception) {
+            null
         }
     }
 

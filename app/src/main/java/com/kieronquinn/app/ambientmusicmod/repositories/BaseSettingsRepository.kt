@@ -173,15 +173,19 @@ abstract class BaseSettingsRepositoryImpl: BaseSettingsRepository {
     })
 
     private fun shared(key: String, default: Double) = ReadWriteProperty({
-        sharedPreferences.getString(key, default.toString())!!.toDouble()
+        sharedPreferences.getString(key, null)?.toDoubleOrNull() ?: default
     }, {
         sharedPreferences.edit().putString(key, it.toString()).commit()
     })
 
     private fun sharedColor(key: String, unusedDefault: Int) = ReadWriteProperty({
         val rawColor = sharedPreferences.getString(key, "") ?: ""
-        if(rawColor.isEmpty()) Integer.MAX_VALUE
-        else Color.parseColor(rawColor)
+        if (rawColor.isEmpty()) Integer.MAX_VALUE
+        else try {
+            Color.parseColor(rawColor)
+        } catch (e: IllegalArgumentException) {
+            Integer.MAX_VALUE
+        }
     }, {
         sharedPreferences.edit().putString(key, it.toHexString()).commit()
     })
@@ -308,11 +312,14 @@ abstract class BaseSettingsRepositoryImpl: BaseSettingsRepository {
     ): ReadWriteProperty<Any?, T> {
         return object : ReadWriteProperty<Any?, T> {
 
+            @Suppress("UNCHECKED_CAST")
             override operator fun getValue(thisRef: Any?, property: KProperty<*>): T {
-                return java.lang.Enum.valueOf(
-                    T::class.java,
-                    sharedPreferences.getString(key, default.name)
-                )
+                val value = sharedPreferences.getString(key, null) ?: return default as T
+                return try {
+                    java.lang.Enum.valueOf(T::class.java, value)
+                } catch (e: IllegalArgumentException) {
+                    default as T
+                }
             }
 
             override operator fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {

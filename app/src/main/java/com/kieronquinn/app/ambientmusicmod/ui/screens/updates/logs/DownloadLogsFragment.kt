@@ -7,7 +7,9 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.core.view.isVisible
+import com.kieronquinn.app.ambientmusicmod.BuildConfig
 import com.kieronquinn.app.ambientmusicmod.R
 import com.kieronquinn.app.ambientmusicmod.model.settings.BaseSettingsItem
 import com.kieronquinn.app.ambientmusicmod.model.settings.GenericSettingsItem
@@ -16,6 +18,7 @@ import com.kieronquinn.app.ambientmusicmod.ui.base.settings.BaseSettingsFragment
 import com.kieronquinn.app.ambientmusicmod.ui.screens.updates.logs.DownloadLogsViewModel.State
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.whenResumed
 import org.koin.androidx.viewmodel.ext.android.viewModel
+import java.io.File
 
 class DownloadLogsFragment : BaseSettingsFragment(), BackAvailable {
 
@@ -23,13 +26,21 @@ class DownloadLogsFragment : BaseSettingsFragment(), BackAvailable {
 
     private val viewModel by viewModel<DownloadLogsViewModel>()
 
-    override val adapter by lazy {
-        DownloadLogsAdapter(binding.settingsBaseRecyclerView, emptyList())
-    }
+    private var _adapter: DownloadLogsAdapter? = null
+    override val adapter: DownloadLogsAdapter
+        get() = _adapter ?: DownloadLogsAdapter(
+            binding.settingsBaseRecyclerView, emptyList()
+        ).also { _adapter = it }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         setupState()
+    }
+
+    override fun onDestroyView() {
+        binding.settingsBaseRecyclerView.adapter = null
+        _adapter = null
+        super.onDestroyView()
     }
 
     override fun onResume() {
@@ -129,14 +140,42 @@ class DownloadLogsFragment : BaseSettingsFragment(), BackAvailable {
     }
 
     private fun copyAndShareLogs(fullText: String) {
-        val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("AMM Download Logs", fullText))
-        Toast.makeText(requireContext(), R.string.diagnostics_copied_toast, Toast.LENGTH_SHORT).show()
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "AMM Download & Astrea Logs")
-            putExtra(Intent.EXTRA_TEXT, fullText)
+        val ctx = context ?: return
+        val maxClipChars = 200_000
+        val clipText = if (fullText.length > maxClipChars) {
+            "... (truncated, full log attached)\n" + fullText.takeLast(maxClipChars)
+        } else {
+            fullText
         }
-        startActivity(Intent.createChooser(shareIntent, getString(R.string.download_logs_copy_share_title)))
+        try {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AMM Download Logs", clipText))
+            Toast.makeText(ctx, R.string.diagnostics_copied_toast, Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+        }
+        try {
+            val logsDir = File(ctx.cacheDir, "logs").apply { mkdirs() }
+            val exportFile = File(logsDir, "amm_download_logs.txt")
+            exportFile.writeText(fullText, Charsets.UTF_8)
+            val uri = FileProvider.getUriForFile(ctx, "${BuildConfig.APPLICATION_ID}.provider", exportFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "AMM Download & Astrea Logs")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, getString(R.string.download_logs_copy_share_title)))
+        } catch (_: Exception) {
+            try {
+                val fallbackText = fullText.takeLast(120_000)
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "AMM Download & Astrea Logs")
+                    putExtra(Intent.EXTRA_TEXT, fallbackText)
+                }
+                startActivity(Intent.createChooser(shareIntent, getString(R.string.download_logs_copy_share_title)))
+            } catch (_: Exception) {
+            }
+        }
     }
 }

@@ -5,6 +5,10 @@ import android.content.Context
 import android.content.Intent
 import com.kieronquinn.app.ambientmusicmod.BuildConfig
 import com.kieronquinn.app.ambientmusicmod.repositories.ExternalAccessRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 
@@ -22,14 +26,23 @@ class ExternalAccessReceiver: BroadcastReceiver(), KoinComponent {
     }
 
     private val externalAccess by inject<ExternalAccessRepository>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onReceive(context: Context, intent: Intent) {
-        when(intent.action) {
-            ACTION_ENABLE -> externalAccess.onEnable(intent)
-            ACTION_DISABLE -> externalAccess.onDisable(intent)
-            ACTION_TOGGLE -> externalAccess.onToggle(intent)
-            ACTION_RUN_RECOGNITION -> externalAccess.onRecognise(intent, false)
-            ACTION_RUN_ONLINE_RECOGNITION -> externalAccess.onRecognise(intent, true)
+        val action = intent.action ?: return
+        val pendingResult = goAsync()
+        scope.launch {
+            try {
+                when (action) {
+                    ACTION_ENABLE -> externalAccess.onEnable(intent)
+                    ACTION_DISABLE -> externalAccess.onDisable(intent)
+                    ACTION_TOGGLE -> externalAccess.onToggle(intent)
+                    ACTION_RUN_RECOGNITION -> externalAccess.onRecognise(intent, false)
+                    ACTION_RUN_ONLINE_RECOGNITION -> externalAccess.onRecognise(intent, true)
+                }
+            } finally {
+                pendingResult.finish()
+            }
         }
     }
 

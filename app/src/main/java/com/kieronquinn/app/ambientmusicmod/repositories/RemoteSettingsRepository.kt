@@ -228,9 +228,17 @@ class RemoteSettingsRepositoryImpl(
         val resolver = context.contentResolver
         resolver.safeQuery(
             SETTINGS_URI, null, null, null, null
-        )?.map {
-            gson.fromJson(it.getString(0), RemoteSettingsState::class.java)
-        }?.firstOrNull()
+        )?.use { cursor ->
+            if (cursor.columnCount <= 0) return@use null
+            cursor.map {
+                try {
+                    if (it.isNull(0)) null
+                    else gson.fromJson(it.getString(0), RemoteSettingsState::class.java)
+                } catch (_: Exception) {
+                    null
+                }
+            }.filterNotNull().firstOrNull()
+        }
     }.flowOn(Dispatchers.IO)
 
     private suspend fun isGoogleAppSupported(): GoogleAppState {
@@ -292,11 +300,10 @@ class RemoteSettingsRepositoryImpl(
             }
             banner == BannerMessage.Downloading -> {
                 //If the remote is reporting that there's superpacks to download, make sure we can do
-                if(!capabilities.hasInternet) {
+                if (!capabilities.hasInternet) {
                     //No internet, can't download
                     banner = BannerMessage.NoInternet
-                }
-                if(!capabilities.unmetered && deviceConfigRepository.superpacksRequireWiFi.get()){
+                } else if (!capabilities.unmetered && deviceConfigRepository.superpacksRequireWiFi.get()) {
                     //Metered connections won't be used to download
                     banner = BannerMessage.WaitingForUnmeteredInternet
                 }
@@ -321,7 +328,6 @@ class RemoteSettingsRepositoryImpl(
         latestRecognition
     ) { settings, latest ->
         if(settings !is SettingsState.Available) return@combine settings
-        shizukuServiceRepository.assertReady()
         SettingsState.Available(
             settings.mainEnabled,
             settings.onDemandEnabled,

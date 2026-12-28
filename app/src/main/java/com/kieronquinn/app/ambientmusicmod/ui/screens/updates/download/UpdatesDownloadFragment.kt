@@ -118,10 +118,8 @@ class UpdatesDownloadFragment: BoundFragment<FragmentUpdatesDownloadFragmentBind
         binding.updatesDownloadSubheading.isVisible = !release.installedVersion.isNullOrEmpty()
         binding.updatesDownloadBody.text = markwon.toMarkdown(release.body)
         binding.updatesDownloadInfo.applyBottomNavigationInset()
-        whenResumed {
-            binding.updatesDownloadDownloadBrowser.onClicked().collect {
-                viewModel.onDownloadBrowserClicked(release.gitHubUrl)
-            }
+        binding.updatesDownloadDownloadBrowser.setOnClickListener {
+            viewModel.onDownloadBrowserClicked(release.gitHubUrl)
         }
     }
 

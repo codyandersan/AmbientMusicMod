@@ -26,9 +26,8 @@ class UpdatesFragment: BoundFragment<FragmentUpdatesBinding>(FragmentUpdatesBind
 
     private val viewModel by viewModel<UpdatesViewModel>()
 
-    private val adapter by lazy {
-        UpdatesAdapter(binding.updatesRecyclerView, emptyList())
-    }
+    private var _adapter: UpdatesAdapter? = null
+    private val adapter get() = _adapter!!
 
     private val importFolderLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -56,11 +55,18 @@ class UpdatesFragment: BoundFragment<FragmentUpdatesBinding>(FragmentUpdatesBind
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        _adapter = UpdatesAdapter(binding.updatesRecyclerView, emptyList())
+        setupRecyclerView()
         setupState()
         setupToasts()
-        setupRecyclerView()
         setupLoading()
         setupSwipeRefresh()
+    }
+
+    override fun onDestroyView() {
+        binding.updatesRecyclerView.adapter = null
+        _adapter = null
+        super.onDestroyView()
     }
 
     override fun onResume() {
@@ -72,6 +78,11 @@ class UpdatesFragment: BoundFragment<FragmentUpdatesBinding>(FragmentUpdatesBind
         setColorSchemeColors(monet.getAccentColor(context))
         setOnRefreshListener {
             viewModel.reload(true)
+        }
+        whenResumed {
+            viewModel.isRefreshing.collect { refreshing ->
+                isRefreshing = refreshing
+            }
         }
     }
 
@@ -107,10 +118,10 @@ class UpdatesFragment: BoundFragment<FragmentUpdatesBinding>(FragmentUpdatesBind
                 binding.updatesRecyclerView.isVisible = false
             }
             is State.Loaded -> {
-                binding.updatesSwipeRefresh.isRefreshing = false
+                binding.updatesSwipeRefresh.isRefreshing = viewModel.isRefreshing.value
                 binding.updatesLoading.isVisible = false
                 binding.updatesRecyclerView.isVisible = true
-                adapter.update(loadItems(state), binding.updatesRecyclerView)
+                _adapter?.update(loadItems(state), binding.updatesRecyclerView)
             }
         }
     }

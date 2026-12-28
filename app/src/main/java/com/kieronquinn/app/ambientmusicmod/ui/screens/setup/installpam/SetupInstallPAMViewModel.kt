@@ -97,7 +97,10 @@ class SetupInstallPAMViewModelImpl(
         flow {
             emit(null)
             if(it == null) return@flow
-            context.broadcastReceiverAsFlow(DownloadManager.ACTION_DOWNLOAD_COMPLETE).first()
+            context.broadcastReceiverAsFlow(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+                .first { intent ->
+                    intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) == it.first
+                }
             emit(getDownloadSuccess(it.first))
         }
     }.flowOn(Dispatchers.IO)
@@ -134,17 +137,19 @@ class SetupInstallPAMViewModelImpl(
     private fun getDownloadProgress(requestId: Long): Double {
         val query = DownloadManager.Query()
         query.setFilterById(requestId)
-        val c: Cursor = downloadManager.query(query)
         var progress = 0.0
-        if (c.moveToFirst()) {
-            val sizeIndex: Int = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-            val downloadedIndex: Int =
-                c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-            val size = c.getInt(sizeIndex)
-            val downloaded = c.getInt(downloadedIndex)
-            if (size != -1) progress = downloaded * 100.0 / size
+        downloadManager.query(query)?.use { c ->
+            if (c.moveToFirst()) {
+                val sizeIndex: Int = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val downloadedIndex: Int =
+                    c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                if (sizeIndex >= 0 && downloadedIndex >= 0) {
+                    val size = c.getLong(sizeIndex)
+                    val downloaded = c.getLong(downloadedIndex)
+                    if (size > 0L) progress = downloaded * 100.0 / size
+                }
+            }
         }
-        c.close()
         return progress
     }
 
@@ -153,14 +158,14 @@ class SetupInstallPAMViewModelImpl(
         val query = DownloadManager.Query().apply {
             setFilterById(requestId)
         }
-        val cursor = downloadManager.query(query)
-        if (cursor.moveToFirst()) {
-            val columnIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-            if (cursor.getInt(columnIndex) == DownloadManager.STATUS_SUCCESSFUL) {
-                success = true
+        downloadManager.query(query)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val columnIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                if (columnIndex >= 0 && cursor.getInt(columnIndex) == DownloadManager.STATUS_SUCCESSFUL) {
+                    success = true
+                }
             }
         }
-        cursor.close()
         return success
     }
 

@@ -23,12 +23,14 @@ class QuickSettingTileService: LifecycleTileService() {
     private val remoteSettings by inject<RemoteSettingsRepository>()
     private val settings by inject<SettingsRepository>()
 
-    private val isEnabled = combine(
-        remoteSettings.getRemoteSettings(), settings.hasSeenSetup.asFlow()
-    ) { settings, hasSeenSetup ->
-        if(settings !is SettingsState.Available) return@combine null
-        Pair(settings.mainEnabled, hasSeenSetup)
-    }.stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    private val isEnabled by lazy {
+        combine(
+            remoteSettings.getRemoteSettings(), settings.hasSeenSetup.asFlow()
+        ) { settings, hasSeenSetup ->
+            if(settings !is SettingsState.Available) return@combine null
+            Pair(settings.mainEnabled, hasSeenSetup)
+        }.stateIn(lifecycleScope, SharingStarted.Eagerly, null)
+    }
 
     private var tileJob: Job? = null
 
@@ -51,34 +53,41 @@ class QuickSettingTileService: LifecycleTileService() {
         tileJob?.cancel()
     }
 
-    private fun updateTile(isEnabled: Boolean?) = qsTile.apply {
-        val iconRes = when(isEnabled){
-            false -> R.drawable.ic_quick_setting_disabled
-            else -> R.drawable.ic_quick_setting_enabled
+    private fun updateTile(isEnabled: Boolean?) {
+        val tile = qsTile ?: return
+        tile.apply {
+            val iconRes = when(isEnabled){
+                false -> R.drawable.ic_quick_setting_disabled
+                else -> R.drawable.ic_quick_setting_enabled
+            }
+            icon = Icon.createWithResource(this@QuickSettingTileService, iconRes)
+            label = resources.getString(R.string.quick_settings_tile_title)
+            val subtitleRes = when(isEnabled){
+                true -> R.string.quick_settings_tile_enabled
+                false -> R.string.quick_settings_tile_disabled
+                null -> null
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                subtitle = subtitleRes?.let { resources.getString(it) }
+            }
+            state = when(isEnabled){
+                true -> Tile.STATE_ACTIVE
+                false -> Tile.STATE_INACTIVE
+                else -> Tile.STATE_UNAVAILABLE
+            }
+            updateTile()
         }
-        icon = Icon.createWithResource(this@QuickSettingTileService, iconRes)
-        label = resources.getString(R.string.quick_settings_tile_title)
-        val subtitleRes = when(isEnabled){
-            true -> R.string.quick_settings_tile_enabled
-            false -> R.string.quick_settings_tile_disabled
-            null -> null
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            subtitle = subtitleRes?.let { resources.getString(it) }
-        }
-        state = when(isEnabled){
-            true -> Tile.STATE_ACTIVE
-            false -> Tile.STATE_INACTIVE
-            else -> Tile.STATE_UNAVAILABLE
-        }
-        updateTile()
     }
 
     override fun onClick() {
         super.onClick()
         whenCreated {
             val current = isEnabled.value?.first ?: return@whenCreated
-            remoteSettings.commitChanges(SettingsStateChange(mainEnabled = !current))
+            try {
+                remoteSettings.commitChanges(SettingsStateChange(mainEnabled = !current))
+            } catch (e: Exception) {
+                // Ignore if remote settings cannot be updated right now
+            }
         }
     }
 

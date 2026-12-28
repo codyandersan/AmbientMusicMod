@@ -137,13 +137,18 @@ class ShizukuService: IShellProxy.Stub() {
     }
 
     override fun AudioRecord_read(audioData: ByteArray, offsetInShorts: Int, sizeInShorts: Int): Int {
-        val outShorts = ShortArray(sizeInShorts)
-        val result = audioRecord.read(outShorts, offsetInShorts, sizeInShorts).also {
-            outShorts.toByteArray().copyInto(audioData)
+        if (sizeInShorts <= 0 || offsetInShorts < 0 || offsetInShorts > sizeInShorts ||
+            (sizeInShorts.toLong() * 2L) > audioData.size.toLong()
+        ) {
+            return AudioRecord.ERROR_BAD_VALUE
         }
-        val bufferSize = AudioRecord_getBufferSizeInFrames()
-        if(result <= 0) return result //Error or empty, don't process
-        return bufferSize
+        val outShorts = ShortArray(sizeInShorts)
+        val result = audioRecord.read(outShorts, offsetInShorts, sizeInShorts)
+        if (result <= 0) return result //Error or empty, don't process
+        val bytes = outShorts.toByteArray()
+        val copyLength = bytes.size.coerceAtMost(audioData.size)
+        bytes.copyInto(audioData, endIndex = copyLength)
+        return AudioRecord_getBufferSizeInFrames()
     }
 
     override fun AudioRecord_startRecording() {
@@ -151,11 +156,15 @@ class ShizukuService: IShellProxy.Stub() {
     }
 
     override fun AudioRecord_release() {
-        try {
-            audioRecord.release()
-            recordingLock.notify()
-        }catch (e: IllegalMonitorStateException){
-            //Already released
+        synchronized(recordingLock) {
+            try {
+                _audioRecord?.release()
+                _audioRecord = null
+            } catch (e: Exception) {
+                //Already released
+            } finally {
+                recordingLock.notify()
+            }
         }
     }
 
@@ -411,10 +420,10 @@ class ShizukuService: IShellProxy.Stub() {
         lockSettings.setBoolean("lock_screen_owner_info_enabled", true, userId)
         lockSettings.setString("lock_screen_owner_info", info, userId)
         //The Settings values are no longer used but this triggers a content update
-        runCommand("settings put secure lock_screen_owner_info_enabled true")
-        runCommand("settings put secure lock_screen_owner_info \"$info\"")
+        runCommand(arrayOf("settings", "put", "secure", "lock_screen_owner_info_enabled", "true"))
+        runCommand(arrayOf("settings", "put", "secure", "lock_screen_owner_info", info))
         //Oxygen OS specific
-        runCommand("settings put secure aod_display_text \"$info\"")
+        runCommand(arrayOf("settings", "put", "secure", "aod_display_text", info))
     }
 
     override fun forceStopNowPlaying() {
@@ -425,9 +434,15 @@ class ShizukuService: IShellProxy.Stub() {
         Runtime.getRuntime().exec(command)
     }
 
+    private fun runCommand(command: Array<String>) {
+        Runtime.getRuntime().exec(command)
+    }
+
     private fun <T> runWithClearedIdentity(block: () -> T): T {
         val token = Binder.clearCallingIdentity()
-        return block().also {
+        return try {
+            block()
+        } finally {
             Binder.restoreCallingIdentity(token)
         }
     }
@@ -466,11 +481,14 @@ class ShizukuService: IShellProxy.Stub() {
     }
 
     private fun grantRestrictedSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         runCommand("cmd appops set ${BuildConfig.APPLICATION_ID} ACCESS_RESTRICTED_SETTINGS allow")
     }
 
     init {
-        grantRestrictedSettings()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            grantRestrictedSettings()
+        }
     }
 
 }

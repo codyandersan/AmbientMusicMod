@@ -43,7 +43,9 @@ class JobsRepositoryImpl(
         }.build()
     }
 
-    private val scope = MainScope()
+    private val scope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
+    )
     private var shouldExpedite = false
     private val contentResolver = context.contentResolver
 
@@ -78,13 +80,15 @@ class JobsRepositoryImpl(
     }
 
     private fun getScheduledJobs(): List<Int> {
-        val cursor = contentResolver.safeQuery(
-            URI_JOBS, null, null, null, null
-        ) ?: return emptyList()
-        return cursor.map {
-            it.getInt(0)
-        }.also {
-            cursor.close()
+        return try {
+            contentResolver.safeQuery(
+                URI_JOBS, null, null, null, null
+            )?.use { cursor ->
+                if (cursor.columnCount <= 0) return@use emptyList()
+                cursor.map { it.getInt(0) }
+            } ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 

@@ -42,18 +42,20 @@ class ShardsDownloadForegroundService : LifecycleService() {
         const val ACTION_FORCE_DOWNLOAD = "com.kieronquinn.app.ambientmusicmod.action.FORCE_DB_DOWNLOAD"
         const val ACTION_CANCEL_DOWNLOAD = "com.kieronquinn.app.ambientmusicmod.action.CANCEL_DB_DOWNLOAD"
 
-        fun start(context: Context, force: Boolean = false) {
+        fun start(context: Context, force: Boolean = false): Boolean {
             val intent = Intent(context, ShardsDownloadForegroundService::class.java).apply {
                 action = if (force) ACTION_FORCE_DOWNLOAD else ACTION_START_DOWNLOAD
             }
-            try {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
+                true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start ShardsDownloadForegroundService", e)
+                false
             }
         }
 
@@ -76,11 +78,15 @@ class ShardsDownloadForegroundService : LifecycleService() {
     }
 
     private var downloadJob: Job? = null
+    @Volatile private var latestStartId: Int = -1
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        latestStartId = startId
         when (intent?.action) {
             ACTION_CANCEL_DOWNLOAD -> {
+                downloadJob?.cancel()
+                downloadJob = null
                 shardsCacheRepository.cancelActiveDownload()
                 stopForegroundCompat()
                 stopSelf(startId)
@@ -120,34 +126,57 @@ class ShardsDownloadForegroundService : LifecycleService() {
      */
     override fun onTimeout(startId: Int) {
         super.onTimeout(startId)
-        handleServiceTimeout("onTimeout(startId=$startId)")
+        handleServiceTimeout(startId, "onTimeout(startId=$startId)")
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         super.onTimeout(startId, fgsType)
-        handleServiceTimeout("onTimeout(startId=$startId, fgsType=$fgsType)")
+        handleServiceTimeout(startId, "onTimeout(startId=$startId, fgsType=$fgsType)")
     }
 
-    private fun handleServiceTimeout(source: String) {
+    private fun handleServiceTimeout(startId: Int, source: String) {
         downloadLogRepository.logWarn(
             TAG,
             "Foreground service time limit reached ($source); checkpointing .part files and stopping gracefully."
         )
+        downloadJob?.cancel()
+        downloadJob = null
         shardsCacheRepository.cancelActiveDownload()
+        try {
+            val n = buildOutcomeNotification(
+                title = getString(R.string.notification_shards_download_paused_title),
+                subtitle = "Paused by system timeout. Progress saved; tap to resume."
+            )
+            notificationManager.notify(NotificationId.SHARDS_DOWNLOAD.ordinal, n)
+        } catch (_: Exception) {
+        }
         stopForegroundCompat()
-        stopSelf()
+        stopSelf(startId)
     }
 
     private fun runDownload(force: Boolean, startId: Int) {
-        if (downloadJob?.isActive == true && !force) return
-        downloadJob?.cancel()
-        downloadJob = lifecycleScope.launch {
-            shardsCacheRepository.executeResumableDownload(force = force) { state ->
-                updateNotificationForState(state)
+        val existing = downloadJob
+        if (existing?.isActive == true && !force) return
+        val newJob = lifecycleScope.launch {
+            if (existing?.isActive == true && force) {
+                shardsCacheRepository.cancelActiveDownload()
+                existing.cancel()
+                try {
+                    existing.join()
+                } catch (_: Exception) {
+                }
             }
-            stopForegroundCompat()
-            stopSelf(startId)
+            shardsCacheRepository.executeResumableDownload(force = force) { state ->
+                if (latestStartId == startId) {
+                    updateNotificationForState(state)
+                }
+            }
+            if (latestStartId == startId) {
+                stopForegroundCompat()
+                stopSelf(startId)
+            }
         }
+        downloadJob = newJob
     }
 
     private fun updateNotificationForState(state: DatabaseDownloadState) {

@@ -7,11 +7,12 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.RemoteException
 import com.kieronquinn.app.ambientmusicmod.PACKAGE_NAME_PAM
+import com.kieronquinn.app.ambientmusicmod.utils.extensions.suspendCancellableCoroutineWithTimeout
 import com.kieronquinn.app.pixelambientmusic.IRecognitionService
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
 interface AmbientServiceRepository {
 
@@ -23,8 +24,12 @@ class AmbientServiceRepositoryImpl(
     private val context: Context
 ): AmbientServiceRepository {
 
-    private var service: IRecognitionService? = null
-    private var serviceConnection: ServiceConnection? = null
+    companion object {
+        private const val BIND_TIMEOUT_MS = 5_000L
+    }
+
+    @Volatile private var service: IRecognitionService? = null
+    @Volatile private var serviceConnection: ServiceConnection? = null
     private val serviceLock = Mutex()
 
     private val serviceIntent by lazy {
@@ -33,22 +38,28 @@ class AmbientServiceRepositoryImpl(
         }
     }
 
-    override suspend fun getService() = serviceLock.withLock {
-        if(!ApiRepository.assertCompatibility()) return@withLock null
+    override suspend fun getService(): IRecognitionService? = serviceLock.withLock {
+        if (!ApiRepository.assertCompatibility()) return@withLock null
         service?.let {
-            if(!it.safePing()) return@let
-            return@withLock it
+            if (it.safePing()) return@withLock it
+            service = null
         }
-        suspendCoroutine {
-            var hasResumed = false
-            val serviceConnection = object: ServiceConnection {
+        serviceConnection?.let { oldConn ->
+            try {
+                context.unbindService(oldConn)
+            } catch (_: Exception) {
+            }
+            serviceConnection = null
+        }
+        suspendCancellableCoroutineWithTimeout<IRecognitionService?>(BIND_TIMEOUT_MS) { cont ->
+            val resumed = AtomicBoolean(false)
+            val newConnection = object : ServiceConnection {
                 override fun onServiceConnected(component: ComponentName, binder: IBinder) {
                     serviceConnection = this
-                    val service = IRecognitionService.Stub.asInterface(binder)
-                    this@AmbientServiceRepositoryImpl.service = service
-                    if(!hasResumed) {
-                        hasResumed = true
-                        it.resume(service)
+                    val bound = IRecognitionService.Stub.asInterface(binder)
+                    service = bound
+                    if (resumed.compareAndSet(false, true)) {
+                        cont.resume(bound)
                     }
                 }
 
@@ -56,15 +67,44 @@ class AmbientServiceRepositoryImpl(
                     serviceConnection = null
                     service = null
                 }
+
+                override fun onBindingDied(name: ComponentName?) {
+                    serviceConnection = null
+                    service = null
+                    if (resumed.compareAndSet(false, true)) {
+                        cont.resume(null)
+                    }
+                }
+
+                override fun onNullBinding(name: ComponentName?) {
+                    serviceConnection = null
+                    service = null
+                    if (resumed.compareAndSet(false, true)) {
+                        cont.resume(null)
+                    }
+                }
             }
-            context.bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+            val bound = try {
+                context.bindService(serviceIntent, newConnection, Context.BIND_AUTO_CREATE)
+            } catch (_: Exception) {
+                false
+            }
+            if (!bound) {
+                try {
+                    context.unbindService(newConnection)
+                } catch (_: Exception) {
+                }
+                if (resumed.compareAndSet(false, true)) {
+                    cont.resume(null)
+                }
+            }
         }
     }
 
     private fun IRecognitionService.safePing(): Boolean {
         return try {
             ping()
-        }catch (e: RemoteException){
+        } catch (e: RemoteException) {
             false
         }
     }

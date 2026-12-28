@@ -4,12 +4,12 @@ import android.content.ContentValues
 import android.database.Cursor
 
 fun <T> Cursor.map(row: (Cursor) -> T): List<T> {
-    moveToFirst()
-    if(isAfterLast) return emptyList()
+    if (!moveToFirst()) return emptyList()
     val list = ArrayList<T>()
     do {
+        if (isBeforeFirst || isAfterLast) continue
         list.add(row(this))
-    }while (moveToNext())
+    } while (moveToNext())
     return list
 }
 

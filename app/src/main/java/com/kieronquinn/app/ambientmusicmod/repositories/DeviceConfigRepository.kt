@@ -225,28 +225,33 @@ class DeviceConfigRepositoryImpl(
 
     private fun setupChange() = GlobalScope.launch {
         onChange.collect {
-            serviceRepository.getService()?.onConfigChanged(listOf(it))
+            try {
+                serviceRepository.getService()?.onConfigChanged(listOf(it))
+            } catch (e: android.os.RemoteException) {
+                // Service died or disconnected during IPC
+            }
         }
     }
 
     override suspend fun sendValues() {
-        serviceRepository.getService()?.onConfigChanged(KEY_MAP.keys.toList())
+        try {
+            serviceRepository.getService()?.onConfigChanged(KEY_MAP.keys.toList())
+        } catch (e: android.os.RemoteException) {
+            // Service died or disconnected during IPC
+        }
     }
 
     override suspend fun getPrimaryLanguage(): String {
         val countryCode = deviceCountry.get().takeIf { it.isNotBlank() }
-            ?: telephonyManager.networkCountryIso
+            ?: telephonyManager.networkCountryIso?.takeIf { it.isNotBlank() }
+            ?: return ShardCountry.US.code
         return ShardCountry.takeIfCountry(countryCode) ?: ShardCountry.US.code
     }
 
     override suspend fun getExtraLanguages(): List<String> {
         val extraLanguages = extraLanguages.get()
         if(extraLanguages.isBlank()) return emptyList()
-        return if(extraLanguages.contains(",")){
-            extraLanguages.split(",")
-        }else{
-            listOf(extraLanguages)
-        }
+        return extraLanguages.split(",").map { it.trim() }.filter { it.isNotBlank() }
     }
 
     init {

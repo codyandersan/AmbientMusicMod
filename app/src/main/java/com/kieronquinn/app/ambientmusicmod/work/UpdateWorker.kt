@@ -5,9 +5,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.work.CoroutineWorker
 import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
-import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.kieronquinn.app.ambientmusicmod.BuildConfig
 import com.kieronquinn.app.ambientmusicmod.R
@@ -19,9 +19,7 @@ import com.kieronquinn.app.ambientmusicmod.repositories.SettingsRepository
 import com.kieronquinn.app.ambientmusicmod.repositories.ShardsRepository
 import com.kieronquinn.app.ambientmusicmod.repositories.UpdatesRepository
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -30,7 +28,7 @@ import java.time.LocalDateTime
 
 class UpdateWorker(
     private val context: Context, workerParams: WorkerParameters
-) : Worker(context, workerParams), KoinComponent {
+) : CoroutineWorker(context, workerParams), KoinComponent {
 
     companion object {
         private const val TAG = "update_check"
@@ -57,11 +55,13 @@ class UpdateWorker(
     private val settingsRepository by inject<SettingsRepository>()
     private val deviceConfigRepository by inject<DeviceConfigRepository>()
 
-    override fun doWork(): Result {
-        GlobalScope.launch {
+    override suspend fun doWork(): Result {
+        return try {
             checkForUpdates()
+            Result.success()
+        } catch (e: Exception) {
+            Result.retry()
         }
-        return Result.success()
     }
 
     private suspend fun checkForUpdates() = withContext(Dispatchers.IO) {

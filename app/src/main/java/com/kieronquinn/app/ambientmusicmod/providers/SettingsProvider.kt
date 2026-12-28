@@ -31,7 +31,7 @@ class SettingsProvider: ContentProvider() {
         selectionArgs: Array<out String>?,
         sortOrder: String?
     ): Cursor? {
-        when(uri.pathSegments[0]){
+        when(uri.pathSegments.firstOrNull()){
             "device_config" -> return getDeviceConfig()
         }
         return null

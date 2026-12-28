@@ -77,42 +77,54 @@ class UpdatesDownloadViewModelImpl(
 
     private suspend fun handleDownloadUpdate() {
         val downloading = state.value as? State.Downloading ?: return
-        val query = DownloadManager.Query()
-        query.setFilterById(downloading.requestId)
-        val c: Cursor = downloadManager.query(query)
-        var progress = 0.0
-        if (c.moveToFirst()) {
-            val sizeIndex: Int =
-                c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-            val downloadedIndex: Int =
-                c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-            val size = c.getInt(sizeIndex)
-            val downloaded = c.getInt(downloadedIndex)
-            if (size != -1) progress = downloaded * 100.0 / size
+        val progress = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val query = DownloadManager.Query()
+            query.setFilterById(downloading.requestId)
+            var pct = 0.0
+            downloadManager.query(query)?.use { c ->
+                if (c.moveToFirst()) {
+                    val sizeIndex: Int =
+                        c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                    val downloadedIndex: Int =
+                        c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                    if (sizeIndex >= 0 && downloadedIndex >= 0) {
+                        val size = c.getLong(sizeIndex)
+                        val downloaded = c.getLong(downloadedIndex)
+                        if (size > 0L) pct = downloaded * 100.0 / size
+                    }
+                }
+            }
+            pct
         }
         state.emit(State.Downloading(downloading.requestId, progress, downloading.downloadFile))
     }
 
     private fun setupDownloadCompleteListener() = viewModelScope.launch {
-        downloadComplete.collect {
-            handleDownloadComplete()
+        downloadComplete.collect { intent ->
+            val completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            handleDownloadComplete(completedId)
         }
     }
 
-    private suspend fun handleDownloadComplete() = viewModelScope.launch {
+    private suspend fun handleDownloadComplete(completedId: Long) {
         val downloading = state.value as? State.Downloading
-        val requestId = downloading?.requestId ?: return@launch
+        val requestId = downloading?.requestId ?: return
+        if (completedId != requestId) return
         val downloadFile = downloading.downloadFile
-        var success = false
-        val query = DownloadManager.Query().apply {
-            setFilterById(requestId)
-        }
-        val cursor = downloadManager.query(query)
-        if (cursor.moveToFirst()) {
-            val columnIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-            if (cursor.getInt(columnIndex) == DownloadManager.STATUS_SUCCESSFUL) {
-                success = true
+        val success = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val query = DownloadManager.Query().apply {
+                setFilterById(requestId)
             }
+            var ok = false
+            downloadManager.query(query)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val columnIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                    if (columnIndex >= 0 && cursor.getInt(columnIndex) == DownloadManager.STATUS_SUCCESSFUL) {
+                        ok = true
+                    }
+                }
+            }
+            ok
         }
         if (success) {
             val outputUri = getUriForFile(downloadFile)

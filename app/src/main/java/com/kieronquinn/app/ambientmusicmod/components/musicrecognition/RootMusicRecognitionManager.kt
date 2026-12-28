@@ -244,11 +244,12 @@ class RootMusicRecognitionManager(private val context: Context, userId: Int) {
         token: IBinder?
     ) = recognitionServiceLock.withLock {
         suspendCancellableCoroutineWithTimeout<IMusicRecognitionService>(SERVICE_CONNECT_TIMEOUT) { resume ->
-            var hasResumed = false
+            val hasResumed = java.util.concurrent.atomic.AtomicBoolean(false)
             musicRecognitionBinder?.let {
-                if(hasResumed || !it.pingBinder()) return@let
-                resume.resume(IMusicRecognitionService.Stub.asInterface(it))
-                hasResumed = true
+                if (hasResumed.get() || !it.pingBinder()) return@let
+                if (hasResumed.compareAndSet(false, true)) {
+                    resume.resume(IMusicRecognitionService.Stub.asInterface(it))
+                }
                 return@suspendCancellableCoroutineWithTimeout
             }
             var dispatcher: IServiceConnection? = null
@@ -256,10 +257,9 @@ class RootMusicRecognitionManager(private val context: Context, userId: Int) {
                 override fun onServiceConnected(component: ComponentName, binder: IBinder) {
                     musicRecognitionBinder = binder
                     musicRecognitionServiceConnection = dispatcher
-                    if(!hasResumed) {
+                    if (hasResumed.compareAndSet(false, true)) {
                         resume.resume(IMusicRecognitionService.Stub.asInterface(binder))
                     }
-                    hasResumed = true
                 }
 
                 override fun onServiceDisconnected(component: ComponentName) {
@@ -321,8 +321,16 @@ class RootMusicRecognitionManager(private val context: Context, userId: Int) {
     }
 
     private fun destroyService() {
-        musicRecognitionServiceConnection?.let { activityManager.unbindService(it) }
+        val connection = musicRecognitionServiceConnection
+        musicRecognitionServiceConnection = null
         musicRecognitionBinder = null
+        connection?.let {
+            try {
+                activityManager.unbindService(it)
+            } catch (e: Exception) {
+                // Already unbound or remote process died
+            }
+        }
     }
 
     /** Removes remote objects from the bundle.  */
@@ -330,7 +338,7 @@ class RootMusicRecognitionManager(private val context: Context, userId: Int) {
         if (bundle == null) {
             return
         }
-        for (key in bundle.keySet()) {
+        for (key in bundle.keySet().toList()) {
             val o = bundle[key]
             if (o is Bundle) {
                 sanitizeBundle(o as Bundle?)

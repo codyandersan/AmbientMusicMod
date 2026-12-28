@@ -73,7 +73,7 @@ class SettingsExtraCountryPickerViewModelImpl(
         val primary = ShardCountry.forCode(deviceConfigRepository.getPrimaryLanguage())
         return deviceConfigRepository.getExtraLanguages().map {
             ShardCountry.forCode(it)
-        }.filterNot { it == primary }
+        }.filterNot { it == primary }.distinct()
     }
 
     override fun onCountrySelected(shardCountry: ShardCountry) {

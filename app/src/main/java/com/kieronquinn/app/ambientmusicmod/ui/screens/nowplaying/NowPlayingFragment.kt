@@ -39,12 +39,8 @@ class NowPlayingFragment: BoundFragment<FragmentNowPlayingBinding>(FragmentNowPl
 
     private val viewModel by viewModel<NowPlayingViewModel>()
 
-    private val adapter by lazy {
-        NowPlayingAdapter(
-            binding.nowPlayingRecyclerView,
-            emptyList()
-        )
-    }
+    private var _adapter: NowPlayingAdapter? = null
+    private val adapter get() = _adapter!!
 
     private val fabMargin by lazy {
         resources.getDimension(R.dimen.bottom_nav_height_margins).toInt()
@@ -52,11 +48,21 @@ class NowPlayingFragment: BoundFragment<FragmentNowPlayingBinding>(FragmentNowPl
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        _adapter = NowPlayingAdapter(
+            binding.nowPlayingRecyclerView,
+            emptyList()
+        )
         setupRecyclerView()
         setupState()
         setupMonet()
         setupFab()
         setupDialog()
+    }
+
+    override fun onDestroyView() {
+        binding.nowPlayingRecyclerView.adapter = null
+        _adapter = null
+        super.onDestroyView()
     }
 
     private fun setupRecyclerView() = with(binding.nowPlayingRecyclerView){
@@ -132,7 +138,7 @@ class NowPlayingFragment: BoundFragment<FragmentNowPlayingBinding>(FragmentNowPl
                 when (state.settings) {
                     is SettingsState.Available -> {
                         val items = state.settings.getItems()
-                        adapter.update(items, binding.nowPlayingRecyclerView)
+                        _adapter?.update(items, binding.nowPlayingRecyclerView)
                         if (state.settings.mainEnabled) {
                             binding.fabNowplayingRecognise.show()
                         } else {

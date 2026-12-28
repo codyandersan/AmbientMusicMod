@@ -17,8 +17,6 @@ import com.kieronquinn.app.ambientmusicmod.ui.screens.nowplaying.NowPlayingViewM
 import com.kieronquinn.app.ambientmusicmod.ui.views.LifecycleAwareRecyclerView
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.filterColour
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.isDarkMode
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.onClicked
-import com.kieronquinn.app.ambientmusicmod.utils.extensions.whenResumed
 
 class NowPlayingAdapter(
     recyclerView: LifecycleAwareRecyclerView,
@@ -92,14 +90,12 @@ class NowPlayingAdapter(
         nowPlayingBannerContent.setText(bannerMessage.message)
         nowPlayingBannerButton.isVisible = bannerMessage.button != null
         nowPlayingBannerButton.setTextColor(accentColour)
-        bannerMessage.button?.let {
-            nowPlayingBannerButton.setText(it.buttonText)
-            whenResumed {
-                nowPlayingBannerButton.onClicked().collect { _ ->
-                    banner.onButtonClick(it.onClick)
-                }
+        bannerMessage.button?.let { button ->
+            nowPlayingBannerButton.setText(button.buttonText)
+            nowPlayingBannerButton.setOnClickListener {
+                banner.onButtonClick(button.onClick)
             }
-        }
+        } ?: nowPlayingBannerButton.setOnClickListener(null)
     }
 
     private fun NowPlayingViewHolder.Footer.setup(
@@ -110,10 +106,8 @@ class NowPlayingAdapter(
         background.setTint(primary)
         setTextColor(accent)
         paintFlags = paintFlags or Paint.ANTI_ALIAS_FLAG or Paint.UNDERLINE_TEXT_FLAG
-        whenResumed {
-            onClicked().collect {
-                item.onLinkClicked()
-            }
+        setOnClickListener {
+            item.onLinkClicked()
         }
     }
 

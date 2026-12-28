@@ -144,14 +144,13 @@ class ShardsListRepositoryImpl(
             authority(AUTHORITY)
             path(METHOD_HASH)
         }.build()
-        val cursor = contentResolver.safeQuery(
+        return contentResolver.safeQuery(
             uri, null, null, null, null
-        ) ?: return null
-        val hash = cursor.map {
-            it.getInt(0)
-        }.firstOrNull()
-        cursor.close()
-        return hash
+        )?.use { cursor ->
+            cursor.map {
+                it.getInt(0)
+            }.firstOrNull()
+        }
     }
 
     private fun getAndCacheTracks() = flow {
@@ -184,14 +183,13 @@ class ShardsListRepositoryImpl(
             authority(AUTHORITY)
             path(METHOD_LIST)
         }.build()
-        val cursor = contentResolver.safeQuery(
+        return contentResolver.safeQuery(
             uri, null, null, null, null
-        ) ?: return emptyList()
-        val shards = cursor.map {
-            it.getString(0)
-        }
-        cursor.close()
-        return shards
+        )?.use { cursor ->
+            cursor.map {
+                it.getString(0)
+            }
+        } ?: emptyList()
     }
 
     private fun getTracksForShard(name: String): List<ShardTrack> {
@@ -220,41 +218,49 @@ class ShardsListRepositoryImpl(
     }
 
     private fun getTracksForUri(uri: Uri, isLinear: Boolean): List<ShardTrack> {
-        val cursor = contentResolver.safeQuery(
+        return contentResolver.safeQuery(
             uri, null, null, null, null
-        ) ?: return emptyList()
-        val columnDbId = cursor.getColumnIndex(COLUMN_DB_ID)
-        val columnId = cursor.getColumnIndex(COLUMN_ID)
-        val columnTrackName = cursor.getColumnIndex(COLUMN_TRACK_NAME)
-        val columnArtist = cursor.getColumnIndex(COLUMN_ARTIST)
-        val columnGoogleId = cursor.getColumnIndex(COLUMN_GOOGLE_ID)
-        val columnPlayers = cursor.getColumnIndex(COLUMN_PLAYERS)
-        val columnAlbum = cursor.getColumnIndex(COLUMN_ALBUM)
-        val columnYear = cursor.getColumnIndex(COLUMN_YEAR)
-        val columnDatabase = cursor.getColumnIndex(COLUMN_DATABASE)
-        return cursor.map {
-            ShardTrack(
-                it.getString(columnDbId),
-                it.getString(columnId),
-                it.getString(columnTrackName),
-                it.getString(columnArtist),
-                it.getString(columnGoogleId),
-                it.getString(columnPlayers).parsePlayers(),
-                it.getString(columnAlbum),
-                it.getInt(columnYear),
-                isLinear,
-                if(columnDatabase != -1){
-                    it.getString(columnDatabase)
-                }else null
-            )
-        }.also {
-            cursor.close()
-        }
+        )?.use { cursor ->
+            val columnDbId = cursor.getColumnIndex(COLUMN_DB_ID)
+            val columnId = cursor.getColumnIndex(COLUMN_ID)
+            val columnTrackName = cursor.getColumnIndex(COLUMN_TRACK_NAME)
+            val columnArtist = cursor.getColumnIndex(COLUMN_ARTIST)
+            val columnGoogleId = cursor.getColumnIndex(COLUMN_GOOGLE_ID)
+            val columnPlayers = cursor.getColumnIndex(COLUMN_PLAYERS)
+            val columnAlbum = cursor.getColumnIndex(COLUMN_ALBUM)
+            val columnYear = cursor.getColumnIndex(COLUMN_YEAR)
+            val columnDatabase = cursor.getColumnIndex(COLUMN_DATABASE)
+            if (columnDbId < 0 || columnId < 0 || columnTrackName < 0 || columnArtist < 0 ||
+                columnGoogleId < 0 || columnPlayers < 0 || columnAlbum < 0 || columnYear < 0
+            ) {
+                return@use emptyList()
+            }
+            cursor.map {
+                ShardTrack(
+                    it.getString(columnDbId) ?: "",
+                    it.getString(columnId) ?: "",
+                    it.getString(columnTrackName) ?: "",
+                    it.getString(columnArtist) ?: "",
+                    it.getString(columnGoogleId) ?: "",
+                    (it.getString(columnPlayers) ?: "").parsePlayers(),
+                    it.getString(columnAlbum) ?: "",
+                    it.getInt(columnYear),
+                    isLinear,
+                    if (columnDatabase >= 0) {
+                        it.getString(columnDatabase)
+                    } else null
+                )
+            }
+        } ?: emptyList()
     }
 
     private fun String.parsePlayers(): Array<String> {
-        if(isEmpty()) return emptyArray()
-        return JSONArray(this).toStringArray()
+        if (isEmpty()) return emptyArray()
+        return try {
+            JSONArray(this).toStringArray()
+        } catch (e: Exception) {
+            emptyArray()
+        }
     }
 
     private fun List<List<ShardTrack>>.merge(): List<ShardTrack> {

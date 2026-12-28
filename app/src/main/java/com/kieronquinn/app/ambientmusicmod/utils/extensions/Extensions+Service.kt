@@ -6,18 +6,20 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import com.kieronquinn.app.ambientmusicmod.components.notifications.NotificationId
 
-fun Service.startForeground(notificationId: NotificationId, notification: Notification) {
-    try {
+fun Service.startForeground(notificationId: NotificationId, notification: Notification): Boolean {
+    return try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 notificationId.ordinal,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
-        }else{
+        } else {
             startForeground(notificationId.ordinal, notification)
         }
-    }catch (e: Exception) {
-        //Caches ForegroundServiceStartNotAllowedException on S+ when unable to startForeground
+        true
+    } catch (e: Exception) {
+        // Catches ForegroundServiceStartNotAllowedException on S+ when unable to startForeground
+        false
     }
 }

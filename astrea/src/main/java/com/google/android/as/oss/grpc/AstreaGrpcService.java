@@ -59,6 +59,13 @@ public class AstreaGrpcService extends Hilt_AstreaGrpcService {
     return binder;
   }
 
+  @Override
+  public void onDestroy() {
+    logger.atInfo().log("AstreaGrpcService#onDestroy called; shutting down gRPC server.");
+    binder = null;
+    super.onDestroy();
+  }
+
   /** Thrown if the GRPC server fails to start. */
   static class PCSBinderException extends RuntimeException {
     public PCSBinderException(String message, Throwable cause) {
