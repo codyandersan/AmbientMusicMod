@@ -15,7 +15,9 @@ import com.kieronquinn.app.ambientmusicmod.repositories.ShizukuServiceRepository
 import com.kieronquinn.app.ambientmusicmod.service.ShizukuService
 import com.kieronquinn.app.ambientmusicmod.utils.extensions.suspendCancellableCoroutineWithTimeout
 import android.util.Log
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +30,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import rikka.shizuku.Shizuku
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 interface ShizukuServiceRepository {
@@ -77,9 +81,10 @@ class ShizukuServiceRepositoryImpl(
     companion object {
         private const val TAG = "ShizukuServiceRepo"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1001
-        private const val SHIZUKU_TIMEOUT = 2500L
+        private const val SHIZUKU_TIMEOUT = 4_000L
         private const val SHIZUKU_PERMISSION_TIMEOUT = 15_000L
-        private const val SHIZUKU_BIND_TIMEOUT = 5_000L
+        private const val SHIZUKU_BIND_TIMEOUT = 10_000L
+        private val RETRY_DELAYS_MS = longArrayOf(1_500L, 3_000L, 6_000L)
     }
 
     private val shizukuComponent by lazy {
@@ -97,18 +102,58 @@ class ShizukuServiceRepositoryImpl(
 
     @Volatile private var serviceConnection: ServiceConnection? = null
     @Volatile private var service: IShellProxy? = null
+    @Volatile private var retryJob: Job? = null
     private val onCreateCalledForConnection = AtomicBoolean(false)
+    private val connectionVersion = AtomicLong(0L)
+    private val retryAttempt = AtomicInteger(0)
     private val serviceLock = Mutex()
     private val runLock = Mutex()
     private val scope = MainScope()
 
     private val onConnectionChange = MutableStateFlow(0L)
 
+    private fun notifyConnectionChanged() {
+        onConnectionChange.value = connectionVersion.incrementAndGet()
+    }
+
+    private fun cancelRetry() {
+        retryJob?.cancel()
+        retryJob = null
+        retryAttempt.set(0)
+    }
+
+    private fun scheduleRetryIfBinderAlive() {
+        if (!safePingBinder()) return
+        val hasPermission = try {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            return
+        }
+        if (!hasPermission) return
+        val attempt = retryAttempt.getAndIncrement()
+        if (attempt >= RETRY_DELAYS_MS.size) return
+        val delayMs = RETRY_DELAYS_MS[attempt]
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(delayMs)
+            if (service == null && safePingBinder()) {
+                Log.i(TAG, "Retrying Shizuku connection (attempt ${attempt + 1}/${RETRY_DELAYS_MS.size})")
+                notifyConnectionChanged()
+            }
+        }
+    }
+
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         service = null
         serviceConnection = null
         onCreateCalledForConnection.set(false)
-        onConnectionChange.value = System.currentTimeMillis()
+        cancelRetry()
+        notifyConnectionChanged()
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        cancelRetry()
+        notifyConnectionChanged()
     }
 
     init {
@@ -116,10 +161,20 @@ class ShizukuServiceRepositoryImpl(
             Shizuku.addBinderDeadListener(binderDeadListener)
         } catch (_: Throwable) {
         }
+        try {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+        } catch (_: Throwable) {
+        }
     }
 
     override val isReady: Flow<Boolean> = onConnectionChange.map {
         assertReadyInternal(allowPermissionPrompt = false)
+    }.onEach { ready ->
+        if (ready) {
+            cancelRetry()
+        } else {
+            scheduleRetryIfBinderAlive()
+        }
     }.distinctUntilChanged().onEach { ready ->
         if (ready && onCreateCalledForConnection.compareAndSet(false, true)) {
             callServiceOnCreate()
@@ -338,29 +393,36 @@ class ShizukuServiceRepositoryImpl(
                     val boundService = IShellProxy.Stub.asInterface(binder)
                     this@ShizukuServiceRepositoryImpl.service = boundService
                     onCreateCalledForConnection.set(false)
+                    cancelRetry()
                     if (resumed.compareAndSet(false, true)) {
                         cont.resume(boundService)
+                    } else {
+                        // Bound after SHIZUKU_BIND_TIMEOUT; trigger re-check so isReady flips true.
+                        notifyConnectionChanged()
                     }
                 }
 
                 override fun onServiceDisconnected(component: ComponentName) {
+                    if (serviceConnection != null && serviceConnection !== this) return
                     serviceConnection = null
                     service = null
                     onCreateCalledForConnection.set(false)
-                    onConnectionChange.value = System.currentTimeMillis()
+                    notifyConnectionChanged()
                 }
 
                 override fun onBindingDied(name: ComponentName?) {
+                    if (serviceConnection != null && serviceConnection !== this) return
                     serviceConnection = null
                     service = null
                     onCreateCalledForConnection.set(false)
                     if (resumed.compareAndSet(false, true)) {
                         cont.resume(null)
                     }
-                    onConnectionChange.value = System.currentTimeMillis()
+                    notifyConnectionChanged()
                 }
 
                 override fun onNullBinding(name: ComponentName?) {
+                    if (serviceConnection != null && serviceConnection !== this) return
                     serviceConnection = null
                     service = null
                     onCreateCalledForConnection.set(false)
